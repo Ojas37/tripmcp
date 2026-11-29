@@ -72,13 +72,23 @@ def _next_counter(prefix: str) -> int:
 
 
 def generate_trip_id() -> str:
-    """Generate a trip ID like TR-0001."""
-    return f"TR-{_next_counter('TR'):04d}"
+    """Generate a unique trip ID like TR-0001, safe across restarts."""
+    from db import query_one
+    row = query_one("SELECT COALESCE(MAX(CAST(SUBSTR(id, 4) AS INTEGER)), 0) AS m FROM trips")
+    db_max = row["m"] if row else 0
+    next_val = max(db_max, _counters.get("TR", 0)) + 1
+    _counters["TR"] = next_val
+    return f"TR-{next_val:04d}"
 
 
 def generate_booking_id() -> str:
-    """Generate a booking ID like BK-0001."""
-    return f"BK-{_next_counter('BK'):04d}"
+    """Generate a unique booking ID like BK-0001, safe across restarts."""
+    from db import query_one
+    row = query_one("SELECT COALESCE(MAX(CAST(SUBSTR(id, 4) AS INTEGER)), 0) AS m FROM bookings")
+    db_max = row["m"] if row else 0
+    next_val = max(db_max, _counters.get("BK", 0)) + 1
+    _counters["BK"] = next_val
+    return f"BK-{next_val:04d}"
 
 
 def generate_flight_id(origin: str, dest: str, date_str: str, seq: int) -> str:

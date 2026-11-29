@@ -1,0 +1,634 @@
+"""
+Booking service — book, change, cancel with atomic transactions and inventory management.
+Every write is in a BEGIN IMMEDIATE transaction. No partial commits.
+"""
+
+import json
+import logging
+import math
+from datetime import datetime
+from typing import Optional
+
+from config import (
+    ErrorCode, REFUND_RATE,
+    FLIGHT_CHANGE_FEE_PER_TRAVELLER, STAY_CHANGE_FEE, ACTIVITY_CHANGE_FEE,
+)
+from db import atomic, query, query_one
+from helpers import (
+    generate_booking_id, detect_item_type, format_inr,
+    rooms_needed, nights_between, validate_date_in_seed_range,
+)
+from services.ledger import append_entry, get_budget, budget_guard, KIND_CHARGE, KIND_REFUND, KIND_FEE
+from services.trip import get_trip, TripError
+
+logger = logging.getLogger("trippilot.booking")
+
+
+class BookingError(Exception):
+    def __init__(self, error_code: str, message: str):
+        self.error_code = error_code
+        self.message = message
+        super().__init__(message)
+
+
+# ── Price Calculation ────────────────────────────────────────────────
+
+def _calc_flight_price(flight_row: dict, traveller_count: int) -> int:
+    return flight_row["price_per_person"] * traveller_count
+
+
+def _calc_stay_price(stay_row: dict, traveller_count: int, check_in: str, check_out: str) -> tuple[int, int, int]:
+    """Returns (total_price, nights, rooms)."""
+    nights = nights_between(check_in, check_out)
+    rooms = rooms_needed(traveller_count)
+    return stay_row["price_per_night"] * nights * rooms, nights, rooms
+
+
+def _calc_activity_price(activity_row: dict, traveller_count: int) -> int:
+    return activity_row["price_per_person"] * traveller_count
+
+
+def _calc_refund(price: int, item_type: str) -> tuple[int, int]:
+    """Returns (refund_amount, fee_kept)."""
+    rate = REFUND_RATE[item_type]
+    refund = int(price * rate)
+    fee_kept = price - refund
+    return refund, fee_kept
+
+
+# ── Core Operations ──────────────────────────────────────────────────
+
+def book_item(
+    trip_id: str,
+    item_id: str,
+    check_in: Optional[str] = None,
+    check_out: Optional[str] = None,
+    date: Optional[str] = None,
+    allow_over_budget: bool = False,
+) -> dict:
+    """Book a flight, stay, or activity. Returns booking dict."""
+    trip = get_trip(trip_id)
+    traveller_count = trip["traveller_count"]
+    item_type = detect_item_type(item_id)
+
+    if item_type is None:
+        raise BookingError(ErrorCode.NOT_FOUND, f"Unknown item ID format: '{item_id}'. IDs start with FL-, ST-, or AC-.")
+
+    # Check not already actively booked in this trip
+    existing = query_one(
+        "SELECT id FROM bookings WHERE trip_id=? AND item_id=? AND status='active'",
+        (trip_id, item_id),
+    )
+    if existing:
+        raise BookingError(
+            ErrorCode.ALREADY_ACTIVE,
+            f"Item '{item_id}' is already actively booked in this trip (booking {existing['id']}). "
+            "Cancel or change that booking first."
+        )
+
+    now = datetime.utcnow().isoformat()
+
+    if item_type == "flight":
+        return _book_flight(trip_id, item_id, traveller_count, date, allow_over_budget, now)
+    elif item_type == "stay":
+        if not check_in or not check_out:
+            raise BookingError(ErrorCode.VALIDATION_ERROR, "check_in and check_out are required for stays.")
+        return _book_stay(trip_id, item_id, traveller_count, check_in, check_out, allow_over_budget, now)
+    else:
+        if not date:
+            raise BookingError(ErrorCode.VALIDATION_ERROR, "date is required for activities.")
+        return _book_activity(trip_id, item_id, traveller_count, date, allow_over_budget, now)
+
+
+def _book_flight(trip_id, item_id, traveller_count, date, allow_over_budget, now):
+    row = query_one("SELECT * FROM flights WHERE id=?", (item_id,))
+    if not row:
+        raise BookingError(ErrorCode.NOT_FOUND, f"Flight '{item_id}' not found.")
+
+    flight = dict(row)
+    if flight["seats_left"] < traveller_count:
+        raise BookingError(
+            ErrorCode.SOLD_OUT,
+            f"Flight '{item_id}' has only {flight['seats_left']} seat(s) left, but you need {traveller_count}."
+        )
+
+    price = _calc_flight_price(flight, traveller_count)
+    _check_budget(trip_id, price, allow_over_budget)
+
+    booking_id = generate_booking_id()
+    with atomic() as cur:
+        # Decrement inventory (guarded)
+        cur.execute(
+            "UPDATE flights SET seats_left = seats_left - ? WHERE id = ? AND seats_left >= ?",
+            (traveller_count, item_id, traveller_count),
+        )
+        if cur.rowcount == 0:
+            raise BookingError(ErrorCode.SOLD_OUT, f"Flight '{item_id}' just sold out. Please search again.")
+
+        # Create booking
+        cur.execute(
+            "INSERT INTO bookings (id,trip_id,item_type,item_id,status,price,traveller_count,date,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (booking_id, trip_id, "flight", item_id, "active", price, traveller_count,
+             date or flight["date"], now),
+        )
+
+        # Charge ledger
+        append_entry(trip_id, booking_id, KIND_CHARGE, price,
+                     f"Flight {item_id} for {traveller_count} traveller(s) on {date or flight['date']}", cur)
+
+    return _get_booking_dict(booking_id)
+
+
+def _book_stay(trip_id, item_id, traveller_count, check_in, check_out, allow_over_budget, now):
+    try:
+        validate_date_in_seed_range(check_in)
+        validate_date_in_seed_range(check_out)
+    except ValueError as e:
+        raise BookingError(ErrorCode.INVALID_DATE, str(e))
+
+    row = query_one("SELECT * FROM stays WHERE id=?", (item_id,))
+    if not row:
+        raise BookingError(ErrorCode.NOT_FOUND, f"Stay '{item_id}' not found.")
+
+    stay = dict(row)
+    price, nights, rooms = _calc_stay_price(stay, traveller_count, check_in, check_out)
+    if nights <= 0:
+        raise BookingError(ErrorCode.INVALID_DATE, "Check-out must be after check-in.")
+
+    if stay["rooms_left"] < rooms:
+        raise BookingError(
+            ErrorCode.SOLD_OUT,
+            f"Stay '{item_id}' has only {stay['rooms_left']} room(s) left, but you need {rooms} for {traveller_count} traveller(s)."
+        )
+
+    _check_budget(trip_id, price, allow_over_budget)
+
+    booking_id = generate_booking_id()
+    with atomic() as cur:
+        cur.execute(
+            "UPDATE stays SET rooms_left = rooms_left - ? WHERE id = ? AND rooms_left >= ?",
+            (rooms, item_id, rooms),
+        )
+        if cur.rowcount == 0:
+            raise BookingError(ErrorCode.SOLD_OUT, f"Stay '{item_id}' just sold out. Please search again.")
+
+        cur.execute(
+            "INSERT INTO bookings (id,trip_id,item_type,item_id,status,price,traveller_count,check_in,check_out,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (booking_id, trip_id, "stay", item_id, "active", price, traveller_count,
+             check_in, check_out, now),
+        )
+        append_entry(trip_id, booking_id, KIND_CHARGE, price,
+                     f"Stay {item_id}: {nights} night(s), {rooms} room(s), {check_in} to {check_out}", cur)
+
+    return _get_booking_dict(booking_id)
+
+
+def _book_activity(trip_id, item_id, traveller_count, date, allow_over_budget, now):
+    try:
+        validate_date_in_seed_range(date)
+    except ValueError as e:
+        raise BookingError(ErrorCode.INVALID_DATE, str(e))
+
+    row = query_one("SELECT * FROM activities WHERE id=?", (item_id,))
+    if not row:
+        raise BookingError(ErrorCode.NOT_FOUND, f"Activity '{item_id}' not found.")
+
+    activity = dict(row)
+    if activity["spots_left"] < traveller_count:
+        raise BookingError(
+            ErrorCode.SOLD_OUT,
+            f"Activity '{item_id}' has only {activity['spots_left']} spot(s) left, but you need {traveller_count}."
+        )
+
+    price = _calc_activity_price(activity, traveller_count)
+    _check_budget(trip_id, price, allow_over_budget)
+
+    booking_id = generate_booking_id()
+    with atomic() as cur:
+        cur.execute(
+            "UPDATE activities SET spots_left = spots_left - ? WHERE id = ? AND spots_left >= ?",
+            (traveller_count, item_id, traveller_count),
+        )
+        if cur.rowcount == 0:
+            raise BookingError(ErrorCode.SOLD_OUT, f"Activity '{item_id}' just sold out. Please search again.")
+
+        cur.execute(
+            "INSERT INTO bookings (id,trip_id,item_type,item_id,status,price,traveller_count,date,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (booking_id, trip_id, "activity", item_id, "active", price, traveller_count, date, now),
+        )
+        append_entry(trip_id, booking_id, KIND_CHARGE, price,
+                     f"Activity {item_id} on {date} for {traveller_count} participant(s)", cur)
+
+    return _get_booking_dict(booking_id)
+
+
+def _check_budget(trip_id: str, amount: int, allow_over: bool):
+    ok, shortfall = budget_guard(trip_id, amount, allow_over)
+    if not ok:
+        budget = get_budget(trip_id)
+        raise BookingError(
+            ErrorCode.OVER_BUDGET,
+            f"This booking costs {format_inr(amount)} but you only have {format_inr(budget.remaining)} remaining. "
+            f"Shortfall: {format_inr(shortfall)}. "
+            f"Call again with allow_over_budget=true if the user agrees to exceed the budget."
+        )
+
+
+# ── Cancel ───────────────────────────────────────────────────────────
+
+def cancel_booking(trip_id: str, booking_id: str) -> dict:
+    """Cancel a booking. Idempotent: cancelling twice returns ALREADY_CANCELLED."""
+    get_trip(trip_id)
+
+    bk = query_one("SELECT * FROM bookings WHERE id=? AND trip_id=?", (booking_id, trip_id))
+    if not bk:
+        raise BookingError(ErrorCode.NOT_FOUND, f"Booking '{booking_id}' not found in trip '{trip_id}'.")
+
+    bk = dict(bk)
+    if bk["status"] == "cancelled":
+        raise BookingError(
+            ErrorCode.ALREADY_CANCELLED,
+            f"Booking '{booking_id}' was already cancelled. No changes made."
+        )
+    if bk["status"] == "replaced":
+        raise BookingError(
+            ErrorCode.ALREADY_CANCELLED,
+            f"Booking '{booking_id}' was already replaced by another booking. No changes made."
+        )
+
+    item_type = bk["item_type"]
+    price = bk["price"]
+    traveller_count = bk["traveller_count"]
+    refund_amount, fee_kept = _calc_refund(price, item_type)
+
+    now = datetime.utcnow().isoformat()
+
+    with atomic() as cur:
+        # Restore inventory
+        _restore_inventory(cur, bk)
+
+        # Mark cancelled
+        cur.execute("UPDATE bookings SET status='cancelled' WHERE id=?", (booking_id,))
+
+        # Ledger refund
+        append_entry(
+            trip_id, booking_id, KIND_REFUND, refund_amount,
+            f"Cancellation refund for {item_type} booking {booking_id} "
+            f"({int(REFUND_RATE[item_type]*100)}% of {format_inr(price)})",
+            cur,
+        )
+
+    return {
+        "booking_id": booking_id,
+        "status": "cancelled",
+        "original_price": price,
+        "refund_amount": refund_amount,
+        "fee_kept": fee_kept,
+        "refund_pct": int(REFUND_RATE[item_type] * 100),
+        "message": (
+            f"Booking {booking_id} cancelled. Refund: {format_inr(refund_amount)} "
+            f"({int(REFUND_RATE[item_type]*100)}%). "
+            + (f"Cancellation fee kept: {format_inr(fee_kept)}." if fee_kept else "Full refund.")
+        ),
+    }
+
+
+def _restore_inventory(cur, bk: dict):
+    """Restore inventory for a booking (called inside atomic())."""
+    item_type = bk["item_type"]
+    item_id = bk["item_id"]
+    traveller_count = bk["traveller_count"]
+
+    if item_type == "flight":
+        cur.execute(
+            "UPDATE flights SET seats_left = seats_left + ? WHERE id=?",
+            (traveller_count, item_id),
+        )
+    elif item_type == "stay":
+        rooms = rooms_needed(traveller_count)
+        cur.execute(
+            "UPDATE stays SET rooms_left = rooms_left + ? WHERE id=?",
+            (rooms, item_id),
+        )
+    elif item_type == "activity":
+        cur.execute(
+            "UPDATE activities SET spots_left = spots_left + ? WHERE id=?",
+            (traveller_count, item_id),
+        )
+
+
+# ── Change ───────────────────────────────────────────────────────────
+
+def change_booking(
+    trip_id: str,
+    booking_id: str,
+    new_item_id: Optional[str] = None,
+    new_date: Optional[str] = None,
+    new_check_in: Optional[str] = None,
+    new_check_out: Optional[str] = None,
+    allow_over_budget: bool = False,
+) -> dict:
+    """Change a booking atomically. Refunds old, charges new, applies fee.
+    All three ledger entries happen in one transaction or none do.
+    """
+    get_trip(trip_id)
+
+    bk = query_one("SELECT * FROM bookings WHERE id=? AND trip_id=?", (booking_id, trip_id))
+    if not bk:
+        raise BookingError(ErrorCode.NOT_FOUND, f"Booking '{booking_id}' not found in trip '{trip_id}'.")
+
+    bk = dict(bk)
+    if bk["status"] == "cancelled":
+        raise BookingError(ErrorCode.ALREADY_CANCELLED, f"Booking '{booking_id}' is already cancelled.")
+    if bk["status"] == "replaced":
+        raise BookingError(ErrorCode.ALREADY_CANCELLED, f"Booking '{booking_id}' has already been replaced.")
+
+    item_type = bk["item_type"]
+    old_price = bk["price"]
+    traveller_count = bk["traveller_count"]
+
+    # Determine new item
+    if new_item_id and detect_item_type(new_item_id) != item_type:
+        raise BookingError(
+            ErrorCode.VALIDATION_ERROR,
+            f"Cannot change item type. Original booking is a {item_type}; new item is a {detect_item_type(new_item_id)}."
+        )
+
+    target_id = new_item_id or bk["item_id"]
+    now = datetime.utcnow().isoformat()
+
+    if item_type == "flight":
+        return _change_flight(trip_id, bk, target_id, new_date, old_price, traveller_count, allow_over_budget, now)
+    elif item_type == "stay":
+        ci = new_check_in or bk["check_in"]
+        co = new_check_out or bk["check_out"]
+        return _change_stay(trip_id, bk, target_id, ci, co, old_price, traveller_count, allow_over_budget, now)
+    else:
+        return _change_activity(trip_id, bk, target_id, new_date or bk["date"], old_price, traveller_count, allow_over_budget, now)
+
+
+def _change_flight(trip_id, old_bk, new_item_id, new_date, old_price, traveller_count, allow_over_budget, now):
+    row = query_one("SELECT * FROM flights WHERE id=?", (new_item_id,))
+    if not row:
+        raise BookingError(ErrorCode.NOT_FOUND, f"Flight '{new_item_id}' not found.")
+    flight = dict(row)
+
+    # Check new availability (need traveller_count seats)
+    # If same item_id, inventory will be restored and re-taken, net = 0
+    seats_check = flight["seats_left"]
+    if new_item_id != old_bk["item_id"]:
+        if seats_check < traveller_count:
+            raise BookingError(ErrorCode.SOLD_OUT, f"New flight '{new_item_id}' doesn't have enough seats.")
+
+    new_price = _calc_flight_price(flight, traveller_count)
+    fee = FLIGHT_CHANGE_FEE_PER_TRAVELLER * traveller_count
+    net_cost = new_price + fee - old_price  # could be negative (cheaper flight)
+
+    if net_cost > 0:
+        _check_budget(trip_id, net_cost, allow_over_budget)
+
+    new_booking_id = generate_booking_id()
+    flight_date = new_date or flight["date"]
+
+    with atomic() as cur:
+        # Restore old inventory
+        _restore_inventory(cur, old_bk)
+
+        # Mark old booking replaced
+        cur.execute("UPDATE bookings SET status='replaced' WHERE id=?", (old_bk["id"],))
+
+        # Decrement new inventory
+        cur.execute(
+            "UPDATE flights SET seats_left = seats_left - ? WHERE id=? AND seats_left >= ?",
+            (traveller_count, new_item_id, traveller_count),
+        )
+        if cur.rowcount == 0:
+            raise BookingError(ErrorCode.SOLD_OUT, f"Flight '{new_item_id}' just sold out.")
+
+        # New booking
+        cur.execute(
+            "INSERT INTO bookings (id,trip_id,item_type,item_id,status,price,traveller_count,date,parent_booking_id,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (new_booking_id, trip_id, "flight", new_item_id, "active",
+             new_price, traveller_count, flight_date, old_bk["id"], now),
+        )
+
+        # Three ledger entries
+        append_entry(trip_id, old_bk["id"], KIND_REFUND, old_price,
+                     f"Change: full refund of old flight booking {old_bk['id']}", cur)
+        append_entry(trip_id, new_booking_id, KIND_CHARGE, new_price,
+                     f"Change: new flight {new_item_id} for {traveller_count} traveller(s)", cur)
+        if fee > 0:
+            append_entry(trip_id, new_booking_id, KIND_FEE, fee,
+                         f"Flight change fee: {format_inr(FLIGHT_CHANGE_FEE_PER_TRAVELLER)}/traveller × {traveller_count}", cur)
+
+    return {
+        "old_booking_id": old_bk["id"],
+        "new_booking_id": new_booking_id,
+        "old_price": old_price,
+        "new_price": new_price,
+        "change_fee": fee,
+        "net_cost": net_cost,
+        "message": (
+            f"Booking changed. Old {old_bk['id']} replaced by {new_booking_id}. "
+            f"Old price: {format_inr(old_price)}, new price: {format_inr(new_price)}, "
+            f"change fee: {format_inr(fee)}. "
+            f"Net {'charge' if net_cost >= 0 else 'saving'}: {format_inr(abs(net_cost))}."
+        ),
+    }
+
+
+def _change_stay(trip_id, old_bk, new_item_id, check_in, check_out, old_price, traveller_count, allow_over_budget, now):
+    try:
+        validate_date_in_seed_range(check_in)
+        validate_date_in_seed_range(check_out)
+    except ValueError as e:
+        raise BookingError(ErrorCode.INVALID_DATE, str(e))
+
+    row = query_one("SELECT * FROM stays WHERE id=?", (new_item_id,))
+    if not row:
+        raise BookingError(ErrorCode.NOT_FOUND, f"Stay '{new_item_id}' not found.")
+    stay = dict(row)
+
+    new_price, nights, rooms = _calc_stay_price(stay, traveller_count, check_in, check_out)
+    if nights <= 0:
+        raise BookingError(ErrorCode.INVALID_DATE, "Check-out must be after check-in.")
+
+    rooms_check = stay["rooms_left"]
+    if new_item_id != old_bk["item_id"] and rooms_check < rooms:
+        raise BookingError(ErrorCode.SOLD_OUT, f"Stay '{new_item_id}' doesn't have enough rooms.")
+
+    fee = STAY_CHANGE_FEE
+    net_cost = new_price + fee - old_price
+
+    if net_cost > 0:
+        _check_budget(trip_id, net_cost, allow_over_budget)
+
+    new_booking_id = generate_booking_id()
+
+    with atomic() as cur:
+        _restore_inventory(cur, old_bk)
+        cur.execute("UPDATE bookings SET status='replaced' WHERE id=?", (old_bk["id"],))
+
+        cur.execute(
+            "UPDATE stays SET rooms_left = rooms_left - ? WHERE id=? AND rooms_left >= ?",
+            (rooms, new_item_id, rooms),
+        )
+        if cur.rowcount == 0:
+            raise BookingError(ErrorCode.SOLD_OUT, f"Stay '{new_item_id}' just sold out.")
+
+        cur.execute(
+            "INSERT INTO bookings (id,trip_id,item_type,item_id,status,price,traveller_count,check_in,check_out,parent_booking_id,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (new_booking_id, trip_id, "stay", new_item_id, "active",
+             new_price, traveller_count, check_in, check_out, old_bk["id"], now),
+        )
+
+        append_entry(trip_id, old_bk["id"], KIND_REFUND, old_price,
+                     f"Change: full refund of old stay booking {old_bk['id']}", cur)
+        append_entry(trip_id, new_booking_id, KIND_CHARGE, new_price,
+                     f"Change: new stay {new_item_id}, {nights} night(s), {check_in} to {check_out}", cur)
+
+    return {
+        "old_booking_id": old_bk["id"],
+        "new_booking_id": new_booking_id,
+        "old_price": old_price,
+        "new_price": new_price,
+        "change_fee": fee,
+        "net_cost": net_cost,
+        "message": (
+            f"Stay changed. Old {old_bk['id']} replaced by {new_booking_id}. "
+            f"Old: {format_inr(old_price)}, new: {format_inr(new_price)}. "
+            f"No change fee for stays. Net {'charge' if net_cost >= 0 else 'saving'}: {format_inr(abs(net_cost))}."
+        ),
+    }
+
+
+def _change_activity(trip_id, old_bk, new_item_id, new_date, old_price, traveller_count, allow_over_budget, now):
+    try:
+        validate_date_in_seed_range(new_date)
+    except ValueError as e:
+        raise BookingError(ErrorCode.INVALID_DATE, str(e))
+
+    row = query_one("SELECT * FROM activities WHERE id=?", (new_item_id,))
+    if not row:
+        raise BookingError(ErrorCode.NOT_FOUND, f"Activity '{new_item_id}' not found.")
+    activity = dict(row)
+
+    new_price = _calc_activity_price(activity, traveller_count)
+    fee = ACTIVITY_CHANGE_FEE
+    net_cost = new_price + fee - old_price
+
+    if net_cost > 0:
+        _check_budget(trip_id, net_cost, allow_over_budget)
+
+    if new_item_id != old_bk["item_id"] and activity["spots_left"] < traveller_count:
+        raise BookingError(ErrorCode.SOLD_OUT, f"Activity '{new_item_id}' doesn't have enough spots.")
+
+    new_booking_id = generate_booking_id()
+
+    with atomic() as cur:
+        _restore_inventory(cur, old_bk)
+        cur.execute("UPDATE bookings SET status='replaced' WHERE id=?", (old_bk["id"],))
+
+        cur.execute(
+            "UPDATE activities SET spots_left = spots_left - ? WHERE id=? AND spots_left >= ?",
+            (traveller_count, new_item_id, traveller_count),
+        )
+        if cur.rowcount == 0:
+            raise BookingError(ErrorCode.SOLD_OUT, f"Activity '{new_item_id}' just sold out.")
+
+        cur.execute(
+            "INSERT INTO bookings (id,trip_id,item_type,item_id,status,price,traveller_count,date,parent_booking_id,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (new_booking_id, trip_id, "activity", new_item_id, "active",
+             new_price, traveller_count, new_date, old_bk["id"], now),
+        )
+
+        append_entry(trip_id, old_bk["id"], KIND_REFUND, old_price,
+                     f"Change: full refund of old activity booking {old_bk['id']}", cur)
+        append_entry(trip_id, new_booking_id, KIND_CHARGE, new_price,
+                     f"Change: new activity {new_item_id} on {new_date}", cur)
+
+    return {
+        "old_booking_id": old_bk["id"],
+        "new_booking_id": new_booking_id,
+        "old_price": old_price,
+        "new_price": new_price,
+        "change_fee": fee,
+        "net_cost": net_cost,
+        "message": (
+            f"Activity changed. Old {old_bk['id']} replaced by {new_booking_id}. "
+            f"Old: {format_inr(old_price)}, new: {format_inr(new_price)}. "
+            f"No change fee for activities. Net {'charge' if net_cost >= 0 else 'saving'}: {format_inr(abs(net_cost))}."
+        ),
+    }
+
+
+# ── Query ────────────────────────────────────────────────────────────
+
+def get_booking(trip_id: str, booking_id: str) -> dict:
+    """Get a single booking with item details and ledger entries."""
+    get_trip(trip_id)
+    bk = query_one("SELECT * FROM bookings WHERE id=? AND trip_id=?", (booking_id, trip_id))
+    if not bk:
+        raise BookingError(ErrorCode.NOT_FOUND, f"Booking '{booking_id}' not found in trip '{trip_id}'.")
+    return _get_booking_dict(booking_id)
+
+
+def get_all_bookings(trip_id: str) -> tuple[list[dict], list[dict]]:
+    """Return (active_bookings, cancelled_or_replaced_bookings) for a trip."""
+    all_bks = query("SELECT * FROM bookings WHERE trip_id=? ORDER BY created_at", (trip_id,))
+    active = []
+    inactive = []
+    for bk in all_bks:
+        d = _get_booking_dict(bk["id"])
+        if bk["status"] == "active":
+            active.append(d)
+        else:
+            inactive.append(d)
+    return active, inactive
+
+
+def _get_booking_dict(booking_id: str) -> dict:
+    """Fetch and enrich a booking with item details and ledger summary."""
+    bk = query_one("SELECT * FROM bookings WHERE id=?", (booking_id,))
+    if not bk:
+        return {}
+    bk = dict(bk)
+
+    # Fetch item details
+    item_type = bk["item_type"]
+    item_id = bk["item_id"]
+    if item_type == "flight":
+        item = query_one("SELECT airline, departure_time, arrival_time FROM flights WHERE id=?", (item_id,))
+        if item:
+            bk["item_name"] = f"{item['airline']} {item['departure_time']}–{item['arrival_time']}"
+    elif item_type == "stay":
+        item = query_one("SELECT name, area FROM stays WHERE id=?", (item_id,))
+        if item:
+            bk["item_name"] = f"{item['name']} ({item['area']})"
+    elif item_type == "activity":
+        item = query_one("SELECT name FROM activities WHERE id=?", (item_id,))
+        if item:
+            bk["item_name"] = item["name"]
+
+    bk.setdefault("item_name", item_id)
+
+    # Ledger summary for this booking
+    ledger = query(
+        "SELECT kind, SUM(amount) as total FROM ledger_entries WHERE booking_id=? GROUP BY kind",
+        (booking_id,),
+    )
+    bk["ledger"] = {r["kind"]: r["total"] for r in ledger}
+
+    # Refund info if cancelled
+    if bk["status"] in ("cancelled", "replaced"):
+        refund_amount = bk["ledger"].get("refund", 0)
+        bk["refund_amount"] = refund_amount
+        bk["fee_kept"] = bk["price"] - refund_amount
+
+    return bk
