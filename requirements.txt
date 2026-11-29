@@ -1,0 +1,7 @@
+fastmcp>=2.0.0
+mcp[cli]
+pydantic>=2.0.0
+uvicorn
+pytest
+pytest-asyncio
+httpx
