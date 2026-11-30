@@ -21,7 +21,7 @@ from seed import seed_database
 from services.ledger import get_budget
 from services.trip import TripError, create_trip as svc_create_trip, get_trip, update_trip as svc_update_trip, reset_trip as svc_reset_trip
 from services.search import SearchError, search_flights as svc_search_flights, search_stays as svc_search_stays, search_activities as svc_search_activities, compare_options as svc_compare_options
-from services.booking import BookingError, book_item as svc_book_item, cancel_booking as svc_cancel_booking, change_booking as svc_change_booking, get_booking as svc_get_booking, get_all_bookings
+from services.booking import BookingError, book_item as svc_book_item, cancel_booking as svc_cancel_booking, change_booking as svc_change_booking, get_booking as svc_get_booking, get_all_bookings, shift_trip as svc_shift_trip
 from services.itinerary import build_itinerary
 from services.split import split_costs as svc_split_costs, add_traveller as svc_add_traveller
 
@@ -635,6 +635,37 @@ def get_itinerary(
             budget=bud,
             warnings=warnings,
             next_hint="Check warnings for any conflicts. Use get_trip_summary for the full summary with budget.",
+        )
+    return _wrap(_run, trip_id)
+
+
+# ── Tool: shift_trip ─────────────────────────────────────────────────
+
+@mcp.tool()
+def shift_trip(
+    trip_id: Annotated[str, Field(description="Your trip ID")],
+    days: Annotated[int | float | str, Field(description="Number of days to shift the trip (e.g. 1 to move one day later, -1 for one day earlier)")],
+    allow_over_budget: Annotated[bool | str, Field(description="Set to true only if user agrees to exceed budget")] = False,
+) -> dict:
+    """Atomically move the entire trip (trip dates + all active flights, stays, and activities) by N days.
+
+    Use this when the user asks to 'move everything one day later' or shift the whole trip.
+    Applies the standard change-fee policy (₹500/traveller per flight, ₹0 for stays/activities).
+    If ANY booking cannot be moved (sold out, outside 120-day window, or over budget), everything rolls back.
+    This tool modifies state.
+    """
+    def _run():
+        d_int = _parse_int(days, "days")
+        aob = _parse_bool(allow_over_budget, "allow_over_budget")
+        res = svc_shift_trip(trip_id, d_int, aob)
+        bud = get_budget(trip_id)
+        return success_response(
+            f"Trip {trip_id} shifted by {d_int} day(s) to {res['new_start_date']} - {res['new_end_date']}. "
+            f"Moved {len(res['moved_bookings'])} booking(s).",
+            data=res,
+            budget=bud,
+            warnings=res.get("warnings", []),
+            next_hint="Call get_trip_summary to review the updated itinerary and budget.",
         )
     return _wrap(_run, trip_id)
 

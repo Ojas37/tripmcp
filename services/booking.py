@@ -6,7 +6,7 @@ Every write is in a BEGIN IMMEDIATE transaction. No partial commits.
 import json
 import logging
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from config import (
@@ -16,7 +16,7 @@ from config import (
 from db import atomic, query, query_one
 from helpers import (
     generate_booking_id, detect_item_type, format_inr,
-    rooms_needed, nights_between, validate_date_in_seed_range,
+    rooms_needed, nights_between, validate_date_in_seed_range, parse_date,
 )
 from services.ledger import append_entry, get_budget, budget_guard, KIND_CHARGE, KIND_REFUND, KIND_FEE
 from services.trip import get_trip, TripError
@@ -689,6 +689,157 @@ def _change_activity(trip_id, old_bk, new_item_id, new_date, old_price, travelle
             f"Old: {format_inr(old_price)}, new: {format_inr(new_price)}. "
             f"No change fee for activities. Net {'charge' if net_cost >= 0 else 'saving'}: {format_inr(abs(net_cost))}."
         ),
+    }
+
+
+def shift_trip(trip_id: str, days: int, allow_over_budget: bool = False) -> dict:
+    """Atomically shift trip dates and every active booking by `days`.
+    Rolls back everything if any item cannot move or budget is exceeded.
+    """
+    if days == 0:
+        raise BookingError(ErrorCode.VALIDATION_ERROR, "days must be non-zero.",
+                           next_hint="Provide a positive or negative integer number of days.")
+
+    trip = get_trip(trip_id)
+    new_start = (parse_date(trip["start_date"]) + timedelta(days=days)).isoformat()
+    new_end = (parse_date(trip["end_date"]) + timedelta(days=days)).isoformat()
+    try:
+        validate_date_in_seed_range(new_start)
+        validate_date_in_seed_range(new_end)
+    except ValueError as e:
+        raise BookingError(ErrorCode.INVALID_DATE, str(e),
+                           next_hint="Shift fewer days so the trip stays within the 120-day window.")
+
+    bud_before = get_budget(trip_id)
+    active_bks = [dict(r) for r in query(
+        "SELECT * FROM bookings WHERE trip_id=? AND status='active' ORDER BY created_at",
+        (trip_id,),
+    )]
+
+    now = datetime.utcnow().isoformat()
+    moved = []
+    total_fee = 0
+    total_net = 0
+
+    with atomic() as cur:
+        for bk in active_bks:
+            itype = bk["item_type"]
+            tc = bk["traveller_count"]
+            old_price = bk["price"]
+            new_bk_id = generate_booking_id(cur)
+
+            if itype == "flight":
+                old_fl = cur.execute("SELECT * FROM flights WHERE id=?", (bk["item_id"],)).fetchone()
+                if not old_fl:
+                    raise BookingError(ErrorCode.NOT_FOUND, f"Flight '{bk['item_id']}' not found.")
+                old_fl = dict(old_fl)
+                target_date = (parse_date(bk["date"] or old_fl["date"]) + timedelta(days=days)).isoformat()
+                _restore_inventory(cur, bk)
+                new_fl = _resolve_flight_on_date(old_fl, target_date, tc)
+                new_price = _calc_flight_price(new_fl, tc)
+                fee = FLIGHT_CHANGE_FEE_PER_TRAVELLER * tc
+                cur.execute("UPDATE bookings SET status='replaced' WHERE id=?", (bk["id"],))
+                cur.execute(
+                    "UPDATE flights SET seats_left = seats_left - ? WHERE id=? AND seats_left >= ?",
+                    (tc, new_fl["id"], tc),
+                )
+                if cur.rowcount == 0:
+                    raise BookingError(ErrorCode.SOLD_OUT, f"Flight '{new_fl['id']}' has no seats left on {target_date}.")
+                cur.execute(
+                    "INSERT INTO bookings (id,trip_id,item_type,item_id,status,price,traveller_count,date,parent_booking_id,created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (new_bk_id, trip_id, "flight", new_fl["id"], "active", new_price, tc, target_date, bk["id"], now),
+                )
+                append_entry(trip_id, bk["id"], KIND_REFUND, old_price, f"Shift trip: refund old flight {bk['id']}", cur)
+                append_entry(trip_id, new_bk_id, KIND_CHARGE, new_price, f"Shift trip: flight {new_fl['id']} on {target_date}", cur)
+                if fee > 0:
+                    append_entry(trip_id, new_bk_id, KIND_FEE, fee, f"Shift trip flight change fee", cur)
+                total_fee += fee
+                total_net += (new_price + fee - old_price)
+                moved.append({"old_booking_id": bk["id"], "new_booking_id": new_bk_id, "type": "flight", "new_date": target_date})
+
+            elif itype == "stay":
+                new_ci = (parse_date(bk["check_in"]) + timedelta(days=days)).isoformat()
+                new_co = (parse_date(bk["check_out"]) + timedelta(days=days)).isoformat()
+                try:
+                    validate_date_in_seed_range(new_ci)
+                    validate_date_in_seed_range(new_co)
+                except ValueError as e:
+                    raise BookingError(ErrorCode.INVALID_DATE, str(e))
+                stay = cur.execute("SELECT * FROM stays WHERE id=?", (bk["item_id"],)).fetchone()
+                if not stay:
+                    raise BookingError(ErrorCode.NOT_FOUND, f"Stay '{bk['item_id']}' not found.")
+                stay = dict(stay)
+                new_price, nights, rooms = _calc_stay_price(stay, tc, new_ci, new_co)
+                _restore_inventory(cur, bk)
+                cur.execute("UPDATE bookings SET status='replaced' WHERE id=?", (bk["id"],))
+                cur.execute(
+                    "UPDATE stays SET rooms_left = rooms_left - ? WHERE id=? AND rooms_left >= ?",
+                    (rooms, bk["item_id"], rooms),
+                )
+                if cur.rowcount == 0:
+                    raise BookingError(ErrorCode.SOLD_OUT, f"Stay '{bk['item_id']}' has no rooms left.")
+                cur.execute(
+                    "INSERT INTO bookings (id,trip_id,item_type,item_id,status,price,traveller_count,check_in,check_out,parent_booking_id,created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (new_bk_id, trip_id, "stay", bk["item_id"], "active", new_price, tc, new_ci, new_co, bk["id"], now),
+                )
+                append_entry(trip_id, bk["id"], KIND_REFUND, old_price, f"Shift trip: refund old stay {bk['id']}", cur)
+                append_entry(trip_id, new_bk_id, KIND_CHARGE, new_price, f"Shift trip: stay {bk['item_id']} {new_ci} to {new_co}", cur)
+                total_net += (new_price - old_price)
+                moved.append({"old_booking_id": bk["id"], "new_booking_id": new_bk_id, "type": "stay", "new_check_in": new_ci, "new_check_out": new_co})
+
+            elif itype == "activity":
+                new_act_date = (parse_date(bk["date"]) + timedelta(days=days)).isoformat()
+                try:
+                    validate_date_in_seed_range(new_act_date)
+                except ValueError as e:
+                    raise BookingError(ErrorCode.INVALID_DATE, str(e))
+                act = cur.execute("SELECT * FROM activities WHERE id=?", (bk["item_id"],)).fetchone()
+                if not act:
+                    raise BookingError(ErrorCode.NOT_FOUND, f"Activity '{bk['item_id']}' not found.")
+                act = dict(act)
+                new_price = _calc_activity_price(act, tc)
+                _restore_inventory(cur, bk)
+                cur.execute("UPDATE bookings SET status='replaced' WHERE id=?", (bk["id"],))
+                cur.execute(
+                    "UPDATE activities SET spots_left = spots_left - ? WHERE id=? AND spots_left >= ?",
+                    (tc, bk["item_id"], tc),
+                )
+                if cur.rowcount == 0:
+                    raise BookingError(ErrorCode.SOLD_OUT, f"Activity '{bk['item_id']}' has no spots left.")
+                cur.execute(
+                    "INSERT INTO bookings (id,trip_id,item_type,item_id,status,price,traveller_count,date,parent_booking_id,created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (new_bk_id, trip_id, "activity", bk["item_id"], "active", new_price, tc, new_act_date, bk["id"], now),
+                )
+                append_entry(trip_id, bk["id"], KIND_REFUND, old_price, f"Shift trip: refund old activity {bk['id']}", cur)
+                append_entry(trip_id, new_bk_id, KIND_CHARGE, new_price, f"Shift trip: activity {bk['item_id']} on {new_act_date}", cur)
+                total_net += (new_price - old_price)
+                moved.append({"old_booking_id": bk["id"], "new_booking_id": new_bk_id, "type": "activity", "new_date": new_act_date})
+
+        if total_net > 0 and not allow_over_budget and bud_before and (bud_before.spent + total_net > bud_before.total):
+            shortfall = (bud_before.spent + total_net) - bud_before.total
+            raise BookingError(
+                ErrorCode.OVER_BUDGET,
+                f"Shifting this trip costs {format_inr(total_net)} net, exceeding your remaining budget by {format_inr(shortfall)}.",
+                next_hint="Call shift_trip again with allow_over_budget=true if the user agrees.",
+            )
+
+        cur.execute("UPDATE trips SET start_date=?, end_date=? WHERE id=?", (new_start, new_end, trip_id))
+
+    from services.itinerary import build_itinerary
+    itinerary_days, warnings = build_itinerary(trip_id)
+    return {
+        "trip_id": trip_id,
+        "days_shifted": days,
+        "new_start_date": new_start,
+        "new_end_date": new_end,
+        "moved_bookings": moved,
+        "change_fee": total_fee,
+        "net_cost": total_net,
+        "itinerary": itinerary_days,
+        "warnings": warnings,
     }
 
 
