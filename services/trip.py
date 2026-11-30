@@ -176,6 +176,14 @@ def update_trip(
                 f"Trip is now over budget by {format_inr(b.spent - budget)}."
             )
 
+    # Check if updated dates leave existing bookings outside the trip window
+    if start_date is not None or end_date is not None:
+        from services.itinerary import build_itinerary
+        _, it_warnings = build_itinerary(trip_id)
+        for w in it_warnings:
+            if w not in warnings:
+                warnings.append(w)
+
     return get_trip(trip_id), warnings
 
 
