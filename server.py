@@ -60,6 +60,38 @@ WORKFLOW: create_trip → search_flights / search_stays / search_activities → 
 
 # ── Helper: safe tool wrapper ────────────────────────────────────────
 
+def _parse_int(val, field_name: str) -> int:
+    """Coerce int/numeric-string to int; reject floats with fractional parts."""
+    if isinstance(val, bool):
+        raise TripError(ErrorCode.VALIDATION_ERROR, f"'{field_name}' must be a whole number, not a boolean.")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if not val.is_integer():
+            raise TripError(ErrorCode.VALIDATION_ERROR, f"'{field_name}' must be a whole number of rupees, got {val}.")
+        return int(val)
+    if isinstance(val, str):
+        s = val.strip()
+        try:
+            return int(s)
+        except ValueError:
+            raise TripError(ErrorCode.VALIDATION_ERROR, f"'{field_name}' must be a valid integer, got '{val}'.")
+    raise TripError(ErrorCode.VALIDATION_ERROR, f"'{field_name}' must be an integer.")
+
+
+def _parse_bool(val, field_name: str) -> bool:
+    """Coerce bool or 'true'/'false' string to bool."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    raise TripError(ErrorCode.VALIDATION_ERROR, f"'{field_name}' must be true or false.")
+
+
 def _wrap(func, trip_id: Optional[str] = None):
     """Execute func(), catch all errors, return envelope dict."""
     try:
@@ -162,8 +194,8 @@ def create_trip(
     destination: Annotated[str, Field(description="Destination city name or code (e.g. 'Goa' or 'GOI')")],
     start_date: Annotated[str, Field(description="Trip start date in YYYY-MM-DD format")],
     end_date: Annotated[str, Field(description="Trip end date in YYYY-MM-DD format")],
-    budget: Annotated[int, Field(description="Total trip budget in whole rupees (e.g. 60000)")],
-    traveller_count: Annotated[int, Field(description="Number of travellers (default 1)", ge=1)] = 1,
+    budget: Annotated[int | float | str, Field(description="Total trip budget in whole rupees (e.g. 60000)")],
+    traveller_count: Annotated[int | float | str, Field(description="Number of travellers (default 1)")] = 1,
     likes: Annotated[Optional[list[str]], Field(description="Preference keywords to favour, e.g. ['beaches', 'culture']")] = None,
     dislikes: Annotated[Optional[list[str]], Field(description="Keywords to avoid, e.g. ['early_flights', 'budget']")] = None,
 ) -> dict:
@@ -177,12 +209,14 @@ def create_trip(
     budget, premium, pool, spa, wifi, beachfront.
     """
     def _run():
-        data = svc_create_trip(origin, destination, start_date, end_date, budget, traveller_count, likes, dislikes)
+        b_int = _parse_int(budget, "budget")
+        t_int = _parse_int(traveller_count, "traveller_count")
+        data = svc_create_trip(origin, destination, start_date, end_date, b_int, t_int, likes, dislikes)
         trip_id = data["trip_id"]
         bud = get_budget(trip_id)
         return success_response(
             f"Trip {trip_id} created from {data['origin']} to {data['destination']}, "
-            f"{start_date} to {end_date}, budget {format_inr(budget)} for {traveller_count} traveller(s).",
+            f"{start_date} to {end_date}, budget {format_inr(b_int)} for {t_int} traveller(s).",
             data=data,
             budget=bud,
             next_hint="Search for flights with search_flights, stays with search_stays, and activities with search_activities.",
@@ -195,7 +229,7 @@ def create_trip(
 @mcp.tool()
 def update_trip(
     trip_id: Annotated[str, Field(description="The trip ID returned by create_trip")],
-    budget: Annotated[Optional[int], Field(description="New total budget in rupees")] = None,
+    budget: Annotated[Optional[int | float | str], Field(description="New total budget in rupees")] = None,
     start_date: Annotated[Optional[str], Field(description="New start date YYYY-MM-DD")] = None,
     end_date: Annotated[Optional[str], Field(description="New end date YYYY-MM-DD")] = None,
     likes: Annotated[Optional[list[str]], Field(description="Replace the likes list")] = None,
@@ -207,7 +241,8 @@ def update_trip(
     Returns the updated trip and the new budget status.
     """
     def _run():
-        trip, warnings = svc_update_trip(trip_id, budget, start_date, end_date, likes, dislikes)
+        b_int = _parse_int(budget, "budget") if budget is not None else None
+        trip, warnings = svc_update_trip(trip_id, b_int, start_date, end_date, likes, dislikes)
         bud = get_budget(trip_id)
         return success_response(
             f"Trip {trip_id} updated.",
@@ -228,7 +263,7 @@ def search_flights(
     destination: Annotated[str, Field(description="Arrival city name or code")],
     date: Annotated[str, Field(description="Travel date YYYY-MM-DD")],
     sort_by: Annotated[str, Field(description="Sort order: 'score' (default, recommended), 'price', or 'departure_time'")] = "score",
-    max_results: Annotated[int, Field(description="Max results to return (default 5, max 10)", ge=1, le=10)] = 5,
+    max_results: Annotated[int | float | str, Field(description="Max results to return (default 5, max 10)")] = 5,
 ) -> dict:
     """Search available flights between two cities on a given date.
 
@@ -240,7 +275,8 @@ def search_flights(
     Does not modify any state.
     """
     def _run():
-        flights = svc_search_flights(trip_id, origin, destination, date, sort_by, max_results)
+        mr = max(1, min(10, _parse_int(max_results, "max_results")))
+        flights = svc_search_flights(trip_id, origin, destination, date, sort_by, mr)
         bud = get_budget(trip_id)
         if not flights:
             return success_response(
@@ -269,7 +305,7 @@ def search_stays(
     check_out: Annotated[str, Field(description="Check-out date YYYY-MM-DD")],
     category: Annotated[Optional[str], Field(description="Filter by category: 'budget', 'mid', or 'premium'")] = None,
     sort_by: Annotated[str, Field(description="Sort: 'score' (default), 'price', or 'rating'")] = "score",
-    max_results: Annotated[int, Field(description="Max results (default 5)", ge=1, le=10)] = 5,
+    max_results: Annotated[int | float | str, Field(description="Max results (default 5, max 10)")] = 5,
 ) -> dict:
     """Search available hotels and stays in a city for given dates.
 
@@ -281,7 +317,8 @@ def search_stays(
     Does not modify any state.
     """
     def _run():
-        stays = svc_search_stays(trip_id, city, check_in, check_out, category, sort_by, max_results)
+        mr = max(1, min(10, _parse_int(max_results, "max_results")))
+        stays = svc_search_stays(trip_id, city, check_in, check_out, category, sort_by, mr)
         bud = get_budget(trip_id)
         if not stays:
             return success_response(
@@ -309,7 +346,7 @@ def search_activities(
     date: Annotated[Optional[str], Field(description="Specific date to check availability YYYY-MM-DD (optional)")] = None,
     category: Annotated[Optional[str], Field(description="Filter: beach, water_sports, culture, food, nature, adventure, wellness")] = None,
     sort_by: Annotated[str, Field(description="Sort: 'score' (default) or 'price'")] = "score",
-    max_results: Annotated[int, Field(description="Max results (default 8)", ge=1, le=15)] = 8,
+    max_results: Annotated[int | float | str, Field(description="Max results (default 8, max 15)")] = 8,
 ) -> dict:
     """Search available activities and experiences in a city.
 
@@ -320,7 +357,8 @@ def search_activities(
     Does not modify any state.
     """
     def _run():
-        activities = svc_search_activities(trip_id, city, date, category, sort_by, max_results)
+        mr = max(1, min(15, _parse_int(max_results, "max_results")))
+        activities = svc_search_activities(trip_id, city, date, category, sort_by, mr)
         bud = get_budget(trip_id)
         if not activities:
             return success_response(
@@ -372,7 +410,7 @@ def book_item(
     check_in: Annotated[Optional[str], Field(description="REQUIRED for stays: check-in date YYYY-MM-DD")] = None,
     check_out: Annotated[Optional[str], Field(description="REQUIRED for stays: check-out date YYYY-MM-DD")] = None,
     date: Annotated[Optional[str], Field(description="REQUIRED for activities: the activity date YYYY-MM-DD. Optional for flights (uses flight's scheduled date)")] = None,
-    allow_over_budget: Annotated[bool, Field(description="Set to true ONLY if the user explicitly agrees to exceed the budget")] = False,
+    allow_over_budget: Annotated[bool | str, Field(description="Set to true ONLY if the user explicitly agrees to exceed the budget")] = False,
 ) -> dict:
     """Book one flight, stay, or activity into a trip.
 
@@ -389,7 +427,8 @@ def book_item(
     This tool modifies state: decrements inventory and charges the ledger.
     """
     def _run():
-        bk = svc_book_item(trip_id, item_id, check_in, check_out, date, allow_over_budget)
+        aob = _parse_bool(allow_over_budget, "allow_over_budget")
+        bk = svc_book_item(trip_id, item_id, check_in, check_out, date, aob)
         bud = get_budget(trip_id)
         return success_response(
             f"Booked {bk.get('item_name', item_id)} (booking ID: {bk['id']}) for {format_inr(bk['price'])}.",
@@ -410,7 +449,7 @@ def change_booking(
     new_date: Annotated[Optional[str], Field(description="New date for flights or activities YYYY-MM-DD")] = None,
     new_check_in: Annotated[Optional[str], Field(description="New check-in date for stays YYYY-MM-DD")] = None,
     new_check_out: Annotated[Optional[str], Field(description="New check-out date for stays YYYY-MM-DD")] = None,
-    allow_over_budget: Annotated[bool, Field(description="Set to true only if user agrees to exceed budget")] = False,
+    allow_over_budget: Annotated[bool | str, Field(description="Set to true only if user agrees to exceed budget")] = False,
 ) -> dict:
     """Change an existing active booking: swap to a different item or move dates.
 
@@ -427,7 +466,8 @@ def change_booking(
     This tool modifies state.
     """
     def _run():
-        result = svc_change_booking(trip_id, booking_id, new_item_id, new_date, new_check_in, new_check_out, allow_over_budget)
+        aob = _parse_bool(allow_over_budget, "allow_over_budget")
+        result = svc_change_booking(trip_id, booking_id, new_item_id, new_date, new_check_in, new_check_out, aob)
         bud = get_budget(trip_id)
         return success_response(
             result["message"],
