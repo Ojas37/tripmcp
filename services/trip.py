@@ -228,6 +228,28 @@ def reset_trip(trip_id: str):
         cur.execute("DELETE FROM bookings WHERE trip_id = ?", (trip_id,))
 
 
+def reset_demo_data():
+    """Restore the full seed state (all inventory, no trips).
+    FOR TESTING / DEMO SETUP ONLY — wipes all trips and bookings.
+    """
+    from db import _write_lock
+    from helpers import reset_id_counters
+    from seed import seed_database
+
+    with _write_lock:
+        with atomic() as cur:
+            cur.execute("DELETE FROM ledger_entries")
+            cur.execute("DELETE FROM booking_participants")
+            cur.execute("DELETE FROM bookings")
+            cur.execute("DELETE FROM travellers")
+            cur.execute("DELETE FROM trips")
+            cur.execute("DELETE FROM flights")
+            cur.execute("DELETE FROM stays")
+            cur.execute("DELETE FROM activities")
+        reset_id_counters()
+        seed_database()
+
+
 def _row_to_dict(row) -> dict:
     d = dict(row)
     if isinstance(d.get("preferences"), str):

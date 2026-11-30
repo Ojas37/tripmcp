@@ -19,7 +19,7 @@ from helpers import format_inr
 from models import success_response, error_response
 from seed import seed_database
 from services.ledger import get_budget
-from services.trip import TripError, create_trip as svc_create_trip, get_trip, update_trip as svc_update_trip, reset_trip as svc_reset_trip
+from services.trip import TripError, create_trip as svc_create_trip, get_trip, update_trip as svc_update_trip, reset_trip as svc_reset_trip, reset_demo_data as svc_reset_demo_data
 from services.search import SearchError, search_flights as svc_search_flights, search_stays as svc_search_stays, search_activities as svc_search_activities, compare_options as svc_compare_options
 from services.booking import BookingError, book_item as svc_book_item, cancel_booking as svc_cancel_booking, change_booking as svc_change_booking, get_booking as svc_get_booking, get_all_bookings, shift_trip as svc_shift_trip
 from services.itinerary import build_itinerary
@@ -692,6 +692,25 @@ def reset_trip(
             next_hint="Call search_flights, search_stays, and search_activities to start fresh bookings.",
         )
     return _wrap(_run, trip_id)
+
+
+# ── Tool: reset_demo_data ────────────────────────────────────────────
+
+@mcp.tool()
+def reset_demo_data() -> dict:
+    """FOR TESTING ONLY: Restore the full seed state (restores all inventory and deletes all trips).
+
+    WARNING: This wipes all trips across the entire server. In a shared/live session with other users,
+    prefer reset_trip(trip_id) instead.
+    """
+    def _run():
+        svc_reset_demo_data()
+        return success_response(
+            "Full demo database restored to initial seed state (all trips cleared, full inventory restored).",
+            data={"reset": "full"},
+            next_hint="Call create_trip to start a fresh trip.",
+        )
+    return _wrap(_run)
 
 
 # ── P1 Tool: add_traveller ───────────────────────────────────────────
