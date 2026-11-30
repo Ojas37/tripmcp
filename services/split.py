@@ -33,13 +33,10 @@ def split_costs(trip_id: str, method: str = "equal") -> dict:
     traveller_list = [dict(t) for t in travellers]
     n = len(traveller_list)
 
-    # Get all active bookings
-    bookings = query(
-        "SELECT * FROM bookings WHERE trip_id=? AND status='active'",
-        (trip_id,),
-    )
-
-    total = sum(b["price"] for b in bookings)
+    # Total spent from ledger (includes active bookings, cancellation fees kept, and change fees)
+    from services.ledger import get_budget
+    bud = get_budget(trip_id)
+    total = bud.spent if bud else 0
     share = total // n
     remainder = total % n
 
@@ -88,14 +85,17 @@ def add_traveller(trip_id: str, name: str, likes: list = None, dislikes: list = 
 
     get_trip(trip_id)
 
-    # Generate traveller ID
-    existing = query("SELECT COUNT(*) as cnt FROM travellers WHERE trip_id=?", (trip_id,))
-    seq = existing[0]["cnt"] + 1
-    traveller_id = f"TV-{seq:03d}"
+    if not name or len(name) > 200:
+        from services.trip import TripError
+        from config import ErrorCode
+        raise TripError(ErrorCode.VALIDATION_ERROR, "Traveller name must be between 1 and 200 characters.")
 
     prefs = json.dumps({"likes": likes or [], "dislikes": dislikes or []})
 
     with atomic() as cur:
+        existing = cur.execute("SELECT COUNT(*) as cnt FROM travellers WHERE trip_id=?", (trip_id,)).fetchone()
+        seq = existing["cnt"] + 1
+        traveller_id = f"{trip_id}-TV-{seq:03d}"
         cur.execute(
             "INSERT INTO travellers (id, trip_id, name, preferences) VALUES (?,?,?,?)",
             (traveller_id, trip_id, name, prefs),
