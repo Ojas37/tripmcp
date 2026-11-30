@@ -754,10 +754,25 @@ async def health_http(request):
 
 # ── Entry point ──────────────────────────────────────────────────────
 
+class _McpTrailingSlashMiddleware:
+    """Normalize /mcp/ to /mcp so clients never hit a 307 http redirect."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("path") == "/mcp/":
+            scope = dict(scope, path="/mcp")
+        await self.app(scope, receive, send)
+
+
 if __name__ == "__main__":
+    from starlette.middleware import Middleware
+    from starlette.middleware.cors import CORSMiddleware
+
     startup()
 
-    # Configure streamable-http for public deployment (stateless + JSON + host-header protection fix)
+    # Configure streamable-http for public deployment (stateless + JSON + proxy headers + CORS)
     run_kwargs = {
         "transport": "streamable-http",
         "host": HOST,
@@ -765,6 +780,16 @@ if __name__ == "__main__":
         "log_level": LOG_LEVEL,
         "stateless_http": True,
         "json_response": True,
+        "uvicorn_config": {"proxy_headers": True, "forwarded_allow_ips": "*"},
+        "middleware": [
+            Middleware(_McpTrailingSlashMiddleware),
+            Middleware(
+                CORSMiddleware,
+                allow_origins=["*"],
+                allow_methods=["GET", "POST", "OPTIONS", "DELETE"],
+                allow_headers=["*"],
+            ),
+        ],
     }
 
     if PUBLIC_DOMAIN:
