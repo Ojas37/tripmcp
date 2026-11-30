@@ -428,7 +428,7 @@ def change_booking(
     now = datetime.utcnow().isoformat()
 
     if item_type == "flight":
-        return _change_flight(trip_id, bk, target_id, new_date, old_price, traveller_count, allow_over_budget, now)
+        return _change_flight(trip_id, bk, new_item_id, new_date, old_price, traveller_count, allow_over_budget, now)
     elif item_type == "stay":
         ci = new_check_in or bk["check_in"]
         co = new_check_out or bk["check_out"]
@@ -437,11 +437,59 @@ def change_booking(
         return _change_activity(trip_id, bk, target_id, new_date or bk["date"], old_price, traveller_count, allow_over_budget, now)
 
 
+def _resolve_flight_on_date(old_flight: dict, new_date: str, traveller_count: int) -> dict:
+    """Find the same airline and nearest departure time on new_date."""
+    try:
+        validate_date_in_seed_range(new_date)
+    except ValueError as e:
+        raise BookingError(ErrorCode.INVALID_DATE, str(e),
+                           next_hint="Use a date within the supported 120-day window.")
+
+    candidates = query(
+        "SELECT * FROM flights WHERE origin=? AND destination=? AND date=? AND seats_left >= ?",
+        (old_flight["origin"], old_flight["destination"], new_date, traveller_count),
+    )
+    if not candidates:
+        raise BookingError(
+            ErrorCode.NOT_FOUND,
+            f"No available flights found for {old_flight['origin']}->{old_flight['destination']} on {new_date}.",
+            next_hint=f"Call search_flights for {old_flight['origin']} to {old_flight['destination']} on {new_date}.",
+        )
+
+    def _to_min(hhmm: str) -> int:
+        h, m = map(int, hhmm.split(":"))
+        return h * 60 + m
+
+    target_min = _to_min(old_flight["departure_time"])
+    same_airline = [dict(c) for c in candidates if c["airline"] == old_flight["airline"]]
+    pool = same_airline if same_airline else [dict(c) for c in candidates]
+    return min(pool, key=lambda c: abs(_to_min(c["departure_time"]) - target_min))
+
+
 def _change_flight(trip_id, old_bk, new_item_id, new_date, old_price, traveller_count, allow_over_budget, now):
-    row = query_one("SELECT * FROM flights WHERE id=?", (new_item_id,))
-    if not row:
-        raise BookingError(ErrorCode.NOT_FOUND, f"Flight '{new_item_id}' not found.")
-    flight = dict(row)
+    if new_item_id is None:
+        old_row = query_one("SELECT * FROM flights WHERE id=?", (old_bk["item_id"],))
+        if not old_row:
+            raise BookingError(ErrorCode.NOT_FOUND, f"Original flight '{old_bk['item_id']}' not found.")
+        old_flight = dict(old_row)
+        if new_date and new_date != old_flight["date"]:
+            flight = _resolve_flight_on_date(old_flight, new_date, traveller_count)
+            new_item_id = flight["id"]
+        else:
+            flight = old_flight
+            new_item_id = old_bk["item_id"]
+    else:
+        row = query_one("SELECT * FROM flights WHERE id=?", (new_item_id,))
+        if not row:
+            raise BookingError(ErrorCode.NOT_FOUND, f"Flight '{new_item_id}' not found.",
+                               next_hint="Call search_flights to find a valid flight ID.")
+        flight = dict(row)
+        if new_date and new_date != flight["date"]:
+            raise BookingError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Flight '{new_item_id}' is scheduled for {flight['date']}, not {new_date}.",
+                next_hint=f"Call search_flights for {new_date} to get a flight ID on that date.",
+            )
 
     # Check new availability (need traveller_count seats)
     # If same item_id, inventory will be restored and re-taken, net = 0
