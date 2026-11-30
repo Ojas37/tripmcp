@@ -107,3 +107,40 @@ def add_traveller(trip_id: str, name: str, likes: list = None, dislikes: list = 
         "trip_id": trip_id,
         "preferences": {"likes": likes or [], "dislikes": dislikes or []},
     }
+
+
+def set_traveller_preferences(
+    trip_id: str,
+    traveller_id: str,
+    likes: list = None,
+    dislikes: list = None,
+) -> dict:
+    """Store per-person likes and dislikes for a registered traveller."""
+    import json
+    from db import atomic
+    from config import ErrorCode
+    from services.trip import TripError
+
+    get_trip(trip_id)
+    row = query_one("SELECT * FROM travellers WHERE id=? AND trip_id=?", (traveller_id, trip_id))
+    if not row:
+        raise TripError(ErrorCode.NOT_FOUND, f"Traveller '{traveller_id}' not found in trip '{trip_id}'.")
+
+    current = json.loads(row["preferences"] or "{}")
+    if likes is not None:
+        current["likes"] = likes
+    if dislikes is not None:
+        current["dislikes"] = dislikes
+
+    with atomic() as cur:
+        cur.execute(
+            "UPDATE travellers SET preferences=? WHERE id=? AND trip_id=?",
+            (json.dumps(current), traveller_id, trip_id),
+        )
+
+    return {
+        "traveller_id": traveller_id,
+        "name": row["name"],
+        "trip_id": trip_id,
+        "preferences": current,
+    }

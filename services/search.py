@@ -125,6 +125,29 @@ def _convenience_score_flight(dep_time: str, dislikes: list) -> int:
     return base
 
 
+def _group_fit(trip_id: str, attrs: dict) -> str:
+    """Evaluate how an item fits individual travellers' preferences."""
+    travellers = query("SELECT name, preferences FROM travellers WHERE trip_id=?", (trip_id,))
+    if not travellers:
+        return "Group preferences not set (using trip-level preferences)."
+
+    conflicts = []
+    fits = 0
+    for t in travellers:
+        prefs = json.loads(t["preferences"] or "{}")
+        dislikes = prefs.get("dislikes", [])
+        hit = [d for d in dislikes if _attr_matches(attrs, d)]
+        if hit:
+            conflicts.append(f"{t['name']} (dislikes {', '.join(hit)})")
+        else:
+            fits += 1
+
+    total = len(travellers)
+    if not conflicts:
+        return f"Fits all {total} traveller(s)."
+    return f"Fits {fits} of {total}; conflicts with {', '.join(conflicts)}."
+
+
 def _rating_score(rating: float) -> int:
     """Convert 1–5 rating to 0–100 score."""
     return int(((rating - 1) / 4) * 100)
@@ -327,6 +350,7 @@ def search_flights(
     for f in flights:
         f["tags_list"] = _flight_tags(f, flights, prefs)
         f["reason"] = _flight_reason(f, flights, prefs, cheapest)
+        f["group_fit"] = _group_fit(trip_id, {"departure_time": f["departure_time"], "tags": f["tags_list"]})
 
     if sort_by == "price":
         flights.sort(key=lambda f: f["total_price"])
@@ -354,6 +378,7 @@ def _format_flight(f: dict, traveller_count: int) -> dict:
         "score": f["score"],
         "tags": f["tags_list"],
         "reason": f["reason"],
+        "group_fit": f.get("group_fit", ""),
         "cancellation_policy": f"Cancellation refunds {int(REFUND_RATE['flight']*100)}% of fare.",
         "change_policy": f"Change fee: {format_inr(FLIGHT_CHANGE_FEE_PER_TRAVELLER * traveller_count)} total (₹{FLIGHT_CHANGE_FEE_PER_TRAVELLER}/traveller) plus any fare difference.",
     }
@@ -412,6 +437,7 @@ def search_stays(
     for s in stays:
         s["tags_list"] = _stay_tags(s, stays)
         s["reason"] = _stay_reason(s, stays, prefs, cheapest)
+        s["group_fit"] = _group_fit(trip_id, {"area": s["area"], "category": s["category"], "amenities": s["amenities_list"], "tags": []})
 
     if sort_by == "price":
         stays.sort(key=lambda s: s["total_price"])
@@ -441,6 +467,7 @@ def _format_stay(s: dict, nights: int, rooms: int) -> dict:
         "score": s["score"],
         "tags": s["tags_list"],
         "reason": s["reason"],
+        "group_fit": s.get("group_fit", ""),
         "cancellation_policy": f"Cancellation refunds {int(REFUND_RATE['stay']*100)}% of total.",
         "change_policy": "Date changes: no fee, only price difference. Availability rechecked.",
     }
@@ -490,6 +517,7 @@ def search_activities(
     for a in activities:
         a["tags_list"] = _activity_tags(a, activities)
         a["reason"] = _activity_reason(a, activities, prefs)
+        a["group_fit"] = _group_fit(trip_id, {"category": a["category"], "slot": a["slot"], "tags": []})
 
     if sort_by == "price":
         activities.sort(key=lambda a: a["total_price"])
@@ -515,6 +543,7 @@ def _format_activity(a: dict, traveller_count: int) -> dict:
         "score": a["score"],
         "tags": a["tags_list"],
         "reason": a["reason"],
+        "group_fit": a.get("group_fit", ""),
         "cancellation_policy": f"Cancellation refunds {int(REFUND_RATE['activity']*100)}% — full refund.",
         "change_policy": "Date/slot changes: no fee.",
     }

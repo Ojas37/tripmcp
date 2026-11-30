@@ -23,7 +23,7 @@ from services.trip import TripError, create_trip as svc_create_trip, get_trip, u
 from services.search import SearchError, search_flights as svc_search_flights, search_stays as svc_search_stays, search_activities as svc_search_activities, compare_options as svc_compare_options
 from services.booking import BookingError, book_item as svc_book_item, cancel_booking as svc_cancel_booking, change_booking as svc_change_booking, get_booking as svc_get_booking, get_all_bookings, shift_trip as svc_shift_trip
 from services.itinerary import build_itinerary
-from services.split import split_costs as svc_split_costs, add_traveller as svc_add_traveller
+from services.split import split_costs as svc_split_costs, add_traveller as svc_add_traveller, set_traveller_preferences as svc_set_traveller_preferences
 
 # ── Logging ──────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -736,6 +736,32 @@ def add_traveller(
             data=result,
             budget=bud,
             next_hint="Add more travellers or call split_costs to calculate cost splitting.",
+        )
+    return _wrap(_run, trip_id)
+
+
+# ── P1 Tool: set_traveller_preferences ───────────────────────────────
+
+@mcp.tool()
+def set_traveller_preferences(
+    trip_id: Annotated[str, Field(description="Your trip ID")],
+    traveller_id: Annotated[str, Field(description="The traveller ID returned by add_traveller")],
+    likes: Annotated[Optional[list[str]], Field(description="Replace likes list for this traveller")] = None,
+    dislikes: Annotated[Optional[list[str]], Field(description="Replace dislikes list for this traveller")] = None,
+) -> dict:
+    """Set or update an individual traveller's likes and dislikes.
+
+    Search results will include a 'group_fit' field showing which travellers an option fits or conflicts with.
+    This tool modifies state.
+    """
+    def _run():
+        result = svc_set_traveller_preferences(trip_id, traveller_id, likes, dislikes)
+        bud = get_budget(trip_id)
+        return success_response(
+            f"Preferences updated for traveller {result['name']} ({traveller_id}).",
+            data=result,
+            budget=bud,
+            next_hint="Run search_flights, search_stays, or search_activities to see group_fit.",
         )
     return _wrap(_run, trip_id)
 
