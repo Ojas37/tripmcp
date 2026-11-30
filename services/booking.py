@@ -25,9 +25,10 @@ logger = logging.getLogger("trippilot.booking")
 
 
 class BookingError(Exception):
-    def __init__(self, error_code: str, message: str):
+    def __init__(self, error_code: str, message: str, next_hint: str = ""):
         self.error_code = error_code
         self.message = message
+        self.next_hint = next_hint
         super().__init__(message)
 
 
@@ -89,23 +90,49 @@ def book_item(
     now = datetime.utcnow().isoformat()
 
     if item_type == "flight":
-        return _book_flight(trip_id, item_id, traveller_count, date, allow_over_budget, now)
+        return _book_flight(trip, item_id, traveller_count, date, allow_over_budget, now)
     elif item_type == "stay":
         if not check_in or not check_out:
-            raise BookingError(ErrorCode.VALIDATION_ERROR, "check_in and check_out are required for stays.")
-        return _book_stay(trip_id, item_id, traveller_count, check_in, check_out, allow_over_budget, now)
+            raise BookingError(ErrorCode.VALIDATION_ERROR, "check_in and check_out are required for stays.",
+                               next_hint="Provide check_in and check_out in YYYY-MM-DD format.")
+        return _book_stay(trip, item_id, traveller_count, check_in, check_out, allow_over_budget, now)
     else:
         if not date:
-            raise BookingError(ErrorCode.VALIDATION_ERROR, "date is required for activities.")
-        return _book_activity(trip_id, item_id, traveller_count, date, allow_over_budget, now)
+            raise BookingError(ErrorCode.VALIDATION_ERROR, "date is required for activities.",
+                               next_hint="Provide date in YYYY-MM-DD format.")
+        return _book_activity(trip, item_id, traveller_count, date, allow_over_budget, now)
 
 
-def _book_flight(trip_id, item_id, traveller_count, date, allow_over_budget, now):
+def _book_flight(trip, item_id, traveller_count, date, allow_over_budget, now):
+    trip_id = trip["id"]
     row = query_one("SELECT * FROM flights WHERE id=?", (item_id,))
     if not row:
-        raise BookingError(ErrorCode.NOT_FOUND, f"Flight '{item_id}' not found.")
+        raise BookingError(ErrorCode.NOT_FOUND, f"Flight '{item_id}' not found.",
+                           next_hint="Call search_flights to find valid flight IDs.")
 
     flight = dict(row)
+    valid_routes = ((trip["origin"], trip["destination"]), (trip["destination"], trip["origin"]))
+    if (flight["origin"], flight["destination"]) not in valid_routes:
+        raise BookingError(
+            ErrorCode.VALIDATION_ERROR,
+            f"Flight '{item_id}' is for {flight['origin']}->{flight['destination']}, which does not match your trip {trip['origin']}<->{trip['destination']}.",
+            next_hint="Call search_flights for your trip's origin and destination.",
+        )
+
+    effective_date = date or flight["date"]
+    if date and date != flight["date"]:
+        raise BookingError(
+            ErrorCode.VALIDATION_ERROR,
+            f"Flight '{item_id}' is scheduled for {flight['date']}, not {date}.",
+            next_hint=f"Call search_flights for date {date} to get a flight scheduled on that date.",
+        )
+    if effective_date < trip["start_date"] or effective_date > trip["end_date"]:
+        raise BookingError(
+            ErrorCode.VALIDATION_ERROR,
+            f"Flight date {effective_date} is outside your trip dates ({trip['start_date']} to {trip['end_date']}).",
+            next_hint="Pick a flight within your trip dates or call update_trip to change trip dates.",
+        )
+
     if flight["seats_left"] < traveller_count:
         raise BookingError(
             ErrorCode.SOLD_OUT,
@@ -140,7 +167,8 @@ def _book_flight(trip_id, item_id, traveller_count, date, allow_over_budget, now
     return _get_booking_dict(booking_id)
 
 
-def _book_stay(trip_id, item_id, traveller_count, check_in, check_out, allow_over_budget, now):
+def _book_stay(trip, item_id, traveller_count, check_in, check_out, allow_over_budget, now):
+    trip_id = trip["id"]
     try:
         validate_date_in_seed_range(check_in)
         validate_date_in_seed_range(check_out)
@@ -149,9 +177,23 @@ def _book_stay(trip_id, item_id, traveller_count, check_in, check_out, allow_ove
 
     row = query_one("SELECT * FROM stays WHERE id=?", (item_id,))
     if not row:
-        raise BookingError(ErrorCode.NOT_FOUND, f"Stay '{item_id}' not found.")
+        raise BookingError(ErrorCode.NOT_FOUND, f"Stay '{item_id}' not found.",
+                           next_hint="Call search_stays to find valid stay IDs.")
 
     stay = dict(row)
+    if stay["city"] != trip["destination"]:
+        raise BookingError(
+            ErrorCode.VALIDATION_ERROR,
+            f"Stay '{item_id}' is in {stay['city']}, but your trip destination is {trip['destination']}.",
+            next_hint=f"Call search_stays for city {trip['destination']}.",
+        )
+    if check_in < trip["start_date"] or check_out > trip["end_date"]:
+        raise BookingError(
+            ErrorCode.VALIDATION_ERROR,
+            f"Stay dates {check_in} to {check_out} are outside your trip dates ({trip['start_date']} to {trip['end_date']}).",
+            next_hint="Use check-in/check-out dates within your trip dates or call update_trip first.",
+        )
+
     price, nights, rooms = _calc_stay_price(stay, traveller_count, check_in, check_out)
     if nights <= 0:
         raise BookingError(ErrorCode.INVALID_DATE, "Check-out must be after check-in.")
@@ -185,7 +227,8 @@ def _book_stay(trip_id, item_id, traveller_count, check_in, check_out, allow_ove
     return _get_booking_dict(booking_id)
 
 
-def _book_activity(trip_id, item_id, traveller_count, date, allow_over_budget, now):
+def _book_activity(trip, item_id, traveller_count, date, allow_over_budget, now):
+    trip_id = trip["id"]
     try:
         validate_date_in_seed_range(date)
     except ValueError as e:
@@ -193,9 +236,33 @@ def _book_activity(trip_id, item_id, traveller_count, date, allow_over_budget, n
 
     row = query_one("SELECT * FROM activities WHERE id=?", (item_id,))
     if not row:
-        raise BookingError(ErrorCode.NOT_FOUND, f"Activity '{item_id}' not found.")
+        raise BookingError(ErrorCode.NOT_FOUND, f"Activity '{item_id}' not found.",
+                           next_hint="Call search_activities to find valid activity IDs.")
 
     activity = dict(row)
+    if activity["city"] != trip["destination"]:
+        raise BookingError(
+            ErrorCode.VALIDATION_ERROR,
+            f"Activity '{item_id}' is in {activity['city']}, but your trip destination is {trip['destination']}.",
+            next_hint=f"Call search_activities for city {trip['destination']}.",
+        )
+    if date < trip["start_date"] or date > trip["end_date"]:
+        raise BookingError(
+            ErrorCode.VALIDATION_ERROR,
+            f"Activity date {date} is outside your trip dates ({trip['start_date']} to {trip['end_date']}).",
+            next_hint="Pick an activity date within your trip dates.",
+        )
+    active_stays = query(
+        "SELECT check_in, check_out FROM bookings WHERE trip_id=? AND item_type='stay' AND status='active'",
+        (trip_id,),
+    )
+    if active_stays and not any(s["check_in"] <= date < s["check_out"] for s in active_stays):
+        raise BookingError(
+            ErrorCode.VALIDATION_ERROR,
+            f"Activity date {date} is outside your booked stay dates.",
+            next_hint="Pick a date covered by your stay or update your stay dates first.",
+        )
+
     if activity["spots_left"] < traveller_count:
         raise BookingError(
             ErrorCode.SOLD_OUT,

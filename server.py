@@ -68,7 +68,7 @@ def _wrap(func, trip_id: Optional[str] = None):
         return result if isinstance(result, dict) and "ok" in result else result
     except (TripError, SearchError, BookingError) as e:
         budget = get_budget(trip_id) if trip_id else None
-        return error_response(e.error_code, e.message, budget=budget)
+        return error_response(e.error_code, e.message, budget=budget, next_hint=getattr(e, "next_hint", ""))
     except Exception as e:
         logger.exception(f"Unexpected error in tool call")
         budget = get_budget(trip_id) if trip_id else None
