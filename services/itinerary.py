@@ -55,6 +55,9 @@ def build_itinerary(trip_id: str) -> tuple[list[dict], list[str]]:
     has_stay_nights: set[str] = set()
     outbound_flights = []
     return_flights = []
+    warnings = []
+    trip_start = start.isoformat()
+    trip_end = end.isoformat()
 
     for bk in active_bks:
         bk = dict(bk)
@@ -70,17 +73,22 @@ def build_itinerary(trip_id: str) -> tuple[list[dict], list[str]]:
                     "price": bk["price"],
                     "departure_time": bk["dep_time"],
                 })
-                # Classify roughly as outbound or return
-                trip_start = start.isoformat()
-                trip_end = end.isoformat()
                 if flight_date == trip_start:
                     outbound_flights.append(bk)
                 elif flight_date == trip_end or flight_date > trip_start:
                     return_flights.append(bk)
+            elif flight_date:
+                warnings.append(
+                    f"Flight '{bk['item_name'] or bk['item_id']}' on {flight_date} is outside your trip dates ({trip_start} to {trip_end})."
+                )
 
         elif item_type == "stay":
             check_in = bk["check_in"]
             check_out = bk["check_out"]
+            if check_in and check_out and (check_in < trip_start or check_out > trip_end):
+                warnings.append(
+                    f"Stay '{bk['item_name'] or bk['item_id']}' ({check_in} to {check_out}) extends outside your trip dates ({trip_start} to {trip_end})."
+                )
             if check_in and check_in in days_map:
                 days_map[check_in]["check_in"].append({
                     "booking_id": bk["id"],
@@ -113,11 +121,14 @@ def build_itinerary(trip_id: str) -> tuple[list[dict], list[str]]:
                     "slot": bk["slot"],
                     "duration_hours": bk["duration"],
                 })
+            elif act_date:
+                warnings.append(
+                    f"Activity '{bk['item_name'] or bk['item_id']}' on {act_date} is outside your trip dates ({trip_start} to {trip_end})."
+                )
 
     days = sorted(days_map.values(), key=lambda d: d["date"])
 
     # ── Conflict Detection ───────────────────────────────────────────
-    warnings = []
 
     for day in days:
         d_str = day["date"]
