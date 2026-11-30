@@ -73,10 +73,10 @@ def create_trip(
     # Build preferences
     prefs = {"likes": likes or [], "dislikes": dislikes or []}
 
-    trip_id = generate_trip_id()
     now = datetime.utcnow().isoformat()
 
     with atomic() as cur:
+        trip_id = generate_trip_id(cur)
         cur.execute(
             "INSERT INTO trips VALUES (?,?,?,?,?,?,?,?,?)",
             (trip_id, origin_code, dest_code, start_date, end_date,

@@ -115,8 +115,8 @@ def _book_flight(trip_id, item_id, traveller_count, date, allow_over_budget, now
     price = _calc_flight_price(flight, traveller_count)
     _check_budget(trip_id, price, allow_over_budget)
 
-    booking_id = generate_booking_id()
     with atomic() as cur:
+        booking_id = generate_booking_id(cur)
         # Decrement inventory (guarded)
         cur.execute(
             "UPDATE flights SET seats_left = seats_left - ? WHERE id = ? AND seats_left >= ?",
@@ -164,8 +164,8 @@ def _book_stay(trip_id, item_id, traveller_count, check_in, check_out, allow_ove
 
     _check_budget(trip_id, price, allow_over_budget)
 
-    booking_id = generate_booking_id()
     with atomic() as cur:
+        booking_id = generate_booking_id(cur)
         cur.execute(
             "UPDATE stays SET rooms_left = rooms_left - ? WHERE id = ? AND rooms_left >= ?",
             (rooms, item_id, rooms),
@@ -205,8 +205,8 @@ def _book_activity(trip_id, item_id, traveller_count, date, allow_over_budget, n
     price = _calc_activity_price(activity, traveller_count)
     _check_budget(trip_id, price, allow_over_budget)
 
-    booking_id = generate_booking_id()
     with atomic() as cur:
+        booking_id = generate_booking_id(cur)
         cur.execute(
             "UPDATE activities SET spots_left = spots_left - ? WHERE id = ? AND spots_left >= ?",
             (traveller_count, item_id, traveller_count),
@@ -390,10 +390,10 @@ def _change_flight(trip_id, old_bk, new_item_id, new_date, old_price, traveller_
     if net_cost > 0:
         _check_budget(trip_id, net_cost, allow_over_budget)
 
-    new_booking_id = generate_booking_id()
     flight_date = new_date or flight["date"]
 
     with atomic() as cur:
+        new_booking_id = generate_booking_id(cur)
         # Restore old inventory
         _restore_inventory(cur, old_bk)
 
@@ -467,9 +467,8 @@ def _change_stay(trip_id, old_bk, new_item_id, check_in, check_out, old_price, t
     if net_cost > 0:
         _check_budget(trip_id, net_cost, allow_over_budget)
 
-    new_booking_id = generate_booking_id()
-
     with atomic() as cur:
+        new_booking_id = generate_booking_id(cur)
         _restore_inventory(cur, old_bk)
         cur.execute("UPDATE bookings SET status='replaced' WHERE id=?", (old_bk["id"],))
 
@@ -528,9 +527,8 @@ def _change_activity(trip_id, old_bk, new_item_id, new_date, old_price, travelle
     if new_item_id != old_bk["item_id"] and activity["spots_left"] < traveller_count:
         raise BookingError(ErrorCode.SOLD_OUT, f"Activity '{new_item_id}' doesn't have enough spots.")
 
-    new_booking_id = generate_booking_id()
-
     with atomic() as cur:
+        new_booking_id = generate_booking_id(cur)
         _restore_inventory(cur, old_bk)
         cur.execute("UPDATE bookings SET status='replaced' WHERE id=?", (old_bk["id"],))
 

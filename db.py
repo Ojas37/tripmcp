@@ -4,6 +4,7 @@ Database layer — SQLite connection, schema, and transaction helpers.
 
 import sqlite3
 import logging
+import threading
 from contextlib import contextmanager
 from typing import Optional
 
@@ -113,45 +114,71 @@ CREATE TABLE IF NOT EXISTS booking_participants (
 );
 """
 
-# ── Connection Management ────────────────────────────────────────────
+# ── Connection Management (Thread-Safe) ───────────────────────────────
 
-_connection: Optional[sqlite3.Connection] = None
+_local = threading.local()
+_conn_lock = threading.Lock()
+_write_lock = threading.RLock()
+_all_connections: list[sqlite3.Connection] = []
+_active_db_path: Optional[str] = None
 
 
 def get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
-    """Get or create the singleton database connection."""
-    global _connection
-    if _connection is None:
-        path = db_path or DB_PATH
-        _connection = sqlite3.connect(path, check_same_thread=False)
-        _connection.row_factory = sqlite3.Row
-        # Critical SQLite configuration
-        _connection.execute("PRAGMA journal_mode = WAL")
-        _connection.execute("PRAGMA foreign_keys = ON")
-        _connection.execute("PRAGMA busy_timeout = 5000")
-        _connection.execute("PRAGMA synchronous = NORMAL")
-        logger.info(f"Database connected: {path}")
-    return _connection
+    """Get or create a thread-local database connection."""
+    global _active_db_path
+    with _conn_lock:
+        if db_path is not None:
+            _active_db_path = db_path
+        target_path = _active_db_path or DB_PATH
+
+    conn = getattr(_local, "conn", None)
+    conn_path = getattr(_local, "db_path", None)
+    if conn is None or conn_path != target_path:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        conn = sqlite3.connect(target_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        _local.conn = conn
+        _local.db_path = target_path
+        with _conn_lock:
+            _all_connections.append(conn)
+        logger.info(f"Database connected: {target_path}")
+    return conn
 
 
 def close_connection():
-    """Close the database connection."""
-    global _connection
-    if _connection is not None:
-        _connection.close()
-        _connection = None
+    """Close all thread-local database connections."""
+    global _active_db_path
+    with _conn_lock:
+        for conn in _all_connections:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        _all_connections.clear()
+        _active_db_path = None
+    _local.conn = None
+    _local.db_path = None
 
 
 def reset_connection():
-    """Reset the connection (for testing)."""
+    """Reset all connections (for testing)."""
     close_connection()
 
 
 def init_db(db_path: Optional[str] = None):
     """Create all tables if they don't exist."""
     conn = get_connection(db_path)
-    conn.executescript(SCHEMA)
-    conn.commit()
+    with _write_lock:
+        conn.executescript(SCHEMA)
+        conn.commit()
     logger.info("Database schema initialized")
 
 
@@ -159,23 +186,17 @@ def init_db(db_path: Optional[str] = None):
 
 @contextmanager
 def atomic():
-    """Context manager for atomic write transactions using BEGIN IMMEDIATE.
-
-    Usage:
-        with atomic() as cursor:
-            cursor.execute("INSERT ...")
-            cursor.execute("UPDATE ...")
-        # Auto-commits on success, rolls back on exception
-    """
-    conn = get_connection()
-    conn.execute("BEGIN IMMEDIATE")
-    cursor = conn.cursor()
-    try:
-        yield cursor
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
+    """Context manager for thread-safe atomic write transactions using BEGIN IMMEDIATE."""
+    with _write_lock:
+        conn = get_connection()
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        try:
+            yield cursor
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
 
 def query(sql: str, params: tuple = ()) -> list[sqlite3.Row]:

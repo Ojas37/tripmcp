@@ -71,20 +71,26 @@ def _next_counter(prefix: str) -> int:
     return _counters[prefix]
 
 
-def generate_trip_id() -> str:
-    """Generate a unique trip ID like TR-0001, safe across restarts."""
-    from db import query_one
-    row = query_one("SELECT COALESCE(MAX(CAST(SUBSTR(id, 4) AS INTEGER)), 0) AS m FROM trips")
+def generate_trip_id(cursor=None) -> str:
+    """Generate a unique trip ID like TR-0001, safe across restarts and threads."""
+    if cursor is not None:
+        row = cursor.execute("SELECT COALESCE(MAX(CAST(SUBSTR(id, 4) AS INTEGER)), 0) AS m FROM trips").fetchone()
+    else:
+        from db import query_one
+        row = query_one("SELECT COALESCE(MAX(CAST(SUBSTR(id, 4) AS INTEGER)), 0) AS m FROM trips")
     db_max = row["m"] if row else 0
     next_val = max(db_max, _counters.get("TR", 0)) + 1
     _counters["TR"] = next_val
     return f"TR-{next_val:04d}"
 
 
-def generate_booking_id() -> str:
-    """Generate a unique booking ID like BK-0001, safe across restarts."""
-    from db import query_one
-    row = query_one("SELECT COALESCE(MAX(CAST(SUBSTR(id, 4) AS INTEGER)), 0) AS m FROM bookings")
+def generate_booking_id(cursor=None) -> str:
+    """Generate a unique booking ID like BK-0001, safe across restarts and threads."""
+    if cursor is not None:
+        row = cursor.execute("SELECT COALESCE(MAX(CAST(SUBSTR(id, 4) AS INTEGER)), 0) AS m FROM bookings").fetchone()
+    else:
+        from db import query_one
+        row = query_one("SELECT COALESCE(MAX(CAST(SUBSTR(id, 4) AS INTEGER)), 0) AS m FROM bookings")
     db_max = row["m"] if row else 0
     next_val = max(db_max, _counters.get("BK", 0)) + 1
     _counters["BK"] = next_val
