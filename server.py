@@ -635,7 +635,7 @@ def add_traveller(
     """Add a named traveller to a trip with their own preferences.
 
     P1 stretch feature. Used for group trips where travellers have different preferences.
-    Returns the traveller ID. Use get_balances after split_costs to see per-person amounts.
+    Returns the traveller ID. Use split_costs to calculate per-person amounts.
     This tool modifies state.
     """
     def _run():
