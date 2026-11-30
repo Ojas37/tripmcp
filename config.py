@@ -3,7 +3,9 @@ TripPilot configuration — single source of truth for all constants.
 """
 
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 # ── Database ────────────────────────────────────────────────────────
 DB_PATH = os.getenv("DB_PATH", "trippilot.db")
@@ -36,12 +38,13 @@ SEED_RANDOM_SEED = 42
 SEED_DAYS_AHEAD = 120  # generate flights for 120 days from deploy date
 
 def seed_start_date() -> date:
-    """First date for which seed data is generated."""
-    return date.today()
+    """First date for which seed data is generated (IST)."""
+    return datetime.now(IST).date()
+
 
 def seed_end_date() -> date:
-    """Last date for which seed data is generated."""
-    return date.today() + timedelta(days=SEED_DAYS_AHEAD)
+    """Last date for which seed data is generated (IST)."""
+    return seed_start_date() + timedelta(days=SEED_DAYS_AHEAD)
 
 # ── Airlines ────────────────────────────────────────────────────────
 AIRLINES = ["IndiGo", "Air India", "SpiceJet", "Vistara", "AirAsia India", "GoFirst"]

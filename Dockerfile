@@ -9,8 +9,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code
 COPY . .
 
-# Create data directory for persistent SQLite
-RUN mkdir -p /data
+# Create non-root user and data directory for persistent SQLite
+RUN useradd -m appuser && mkdir -p /data && chown -R appuser:appuser /app /data
+USER appuser
 
 # Default DB path to persistent volume mount
 ENV DB_PATH=/data/trippilot.db

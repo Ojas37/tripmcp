@@ -36,6 +36,12 @@ def create_trip(
     dislikes: Optional[list] = None,
 ) -> dict:
     """Create a new trip. Returns the trip dict."""
+    if not origin or len(origin) > 200 or not destination or len(destination) > 200:
+        raise TripError(ErrorCode.VALIDATION_ERROR, "City names must be between 1 and 200 characters.")
+    for kw in (likes or []) + (dislikes or []):
+        if len(str(kw)) > 200:
+            raise TripError(ErrorCode.VALIDATION_ERROR, "Preference keywords must be 200 characters or fewer.")
+
     # Validate cities
     origin_code = resolve_city(origin)
     if not origin_code:
