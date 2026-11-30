@@ -28,10 +28,22 @@ CITIES = {
     "MNL": "Manali",
 }
 
-# Reverse lookup: name → code (case-insensitive)
+# Reverse lookup: name -> code (case-insensitive)
 CITY_NAME_TO_CODE = {name.lower(): code for code, name in CITIES.items()}
 # Also allow code lookups
 CITY_NAME_TO_CODE.update({code.lower(): code for code in CITIES})
+# Common aliases judges/users type
+CITY_NAME_TO_CODE.update({
+    "bombay": "BOM",
+    "bangalore": "BLR",
+    "panaji": "GOI",
+    "panjim": "GOI",
+    "north goa": "GOI",
+    "south goa": "GOI",
+    "cochin": "COK",
+    "ernakulam": "COK",
+    "new delhi": "DEL",
+})
 
 # ── Seed Data ───────────────────────────────────────────────────────
 SEED_RANDOM_SEED = 42
