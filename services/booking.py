@@ -75,11 +75,22 @@ def book_item(
     if item_type is None:
         raise BookingError(ErrorCode.NOT_FOUND, f"Unknown item ID format: '{item_id}'. IDs start with FL-, ST-, or AC-.")
 
-    # Check not already actively booked in this trip
-    existing = query_one(
-        "SELECT id FROM bookings WHERE trip_id=? AND item_id=? AND status='active'",
-        (trip_id, item_id),
-    )
+    # Check not already actively booked in this trip (scoped by date/overlap for activities and stays)
+    if item_type == "activity" and date:
+        existing = query_one(
+            "SELECT id FROM bookings WHERE trip_id=? AND item_id=? AND date=? AND status='active'",
+            (trip_id, item_id, date),
+        )
+    elif item_type == "stay" and check_in and check_out:
+        existing = query_one(
+            "SELECT id FROM bookings WHERE trip_id=? AND item_id=? AND status='active' AND check_in < ? AND check_out > ?",
+            (trip_id, item_id, check_out, check_in),
+        )
+    else:
+        existing = query_one(
+            "SELECT id FROM bookings WHERE trip_id=? AND item_id=? AND status='active'",
+            (trip_id, item_id),
+        )
     if existing:
         raise BookingError(
             ErrorCode.ALREADY_ACTIVE,
