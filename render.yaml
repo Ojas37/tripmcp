@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: trippilot-mcp
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    dockerCommand: python server.py
+    disk:
+      name: trippilot-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: DB_PATH
+        value: /data/trippilot.db
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: "8000"
+      - key: LOG_LEVEL
+        value: info
+      - key: PUBLIC_DOMAIN
+        value: ""
+      - key: AUTO_RESET_ON_BOOT
+        value: "false"
