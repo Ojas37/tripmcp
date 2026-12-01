@@ -292,20 +292,9 @@ ACTIVITY_DATA = {
 }
 
 
-def seed_database():
-    """Generate and insert all seed data. Deterministic via fixed random seed."""
-    rng = random.Random(SEED_RANDOM_SEED)
-
-    conn = get_connection()
-    cursor = conn.cursor()
-
-    logger.info("Seeding database...")
-
-    # ── Generate Flights ────────────────────────────────────────────
+def _generate_flights_range(cursor, rng: random.Random, start_dt: date, end_dt: date) -> int:
+    """Insert flights for all city pairs from start_dt to end_dt (inclusive)."""
     city_codes = list(CITIES.keys())
-    start = seed_start_date()
-    end = seed_end_date()
-
     flight_count = 0
     for origin in city_codes:
         for dest in city_codes:
@@ -315,22 +304,18 @@ def seed_database():
             route_tier = _get_route_tier(origin, dest)
             multiplier = TIER_MULTIPLIERS[route_tier]
 
-            # Pick 3-6 flight templates per route per day
             num_flights = rng.randint(3, 6)
             templates = rng.sample(FLIGHT_TEMPLATES, min(num_flights, len(FLIGHT_TEMPLATES)))
 
-            current = start
-            while current <= end:
+            current = start_dt
+            while current <= end_dt:
                 for seq, (dep_time, offset, price_tier, base_tags) in enumerate(templates, 1):
                     low, high = PRICE_TIERS[price_tier]
                     base_price = rng.randint(low, high)
-                    price = int(base_price * multiplier)
-                    # Round to nearest 100
-                    price = round(price / 100) * 100
+                    price = round(int(base_price * multiplier) / 100) * 100
 
                     arrival = _calc_arrival(dep_time, offset + rng.randint(-10, 10))
                     seats = rng.choice([40, 60, 80, 120, 150, 180])
-                    # Some flights nearly sold out
                     seats_left = rng.randint(0, seats) if rng.random() < 0.1 else rng.randint(5, seats)
 
                     flight_id = generate_flight_id(origin, dest, current.isoformat(), seq)
@@ -338,52 +323,92 @@ def seed_database():
                     tags = json.dumps(base_tags)
 
                     cursor.execute(
-                        "INSERT INTO flights VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        "INSERT OR IGNORE INTO flights VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (flight_id, origin, dest, current.isoformat(), dep_time, arrival,
                          airline, price, seats, seats_left, tags)
                     )
                     flight_count += 1
 
                 current += timedelta(days=1)
+    return flight_count
 
-    logger.info(f"  Flights: {flight_count}")
 
-    # ── Generate Stays ──────────────────────────────────────────────
-    stay_count = 0
-    for city, hotels in STAY_DATA.items():
-        for seq, (name, area, category, price, rating, amenities) in enumerate(hotels, 1):
-            stay_id = generate_stay_id(city, seq)
-            rooms_total = rng.randint(10, 50)
-            rooms_left = rng.randint(3, rooms_total)
+def seed_database():
+    """Generate and insert all seed data. Deterministic and idempotent under atomic()."""
+    from db import atomic
 
-            cursor.execute(
-                "INSERT INTO stays VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (stay_id, city, name, area, category, price, rating,
-                 json.dumps(amenities), rooms_total, rooms_left)
-            )
-            stay_count += 1
+    rng = random.Random(SEED_RANDOM_SEED)
+    start = seed_start_date()
+    end = seed_end_date()
 
-    logger.info(f"  Stays: {stay_count}")
+    with atomic() as cursor:
+        existing = cursor.execute("SELECT COUNT(*) as cnt FROM flights").fetchone()
+        if existing and existing["cnt"] > 0:
+            logger.info("Database already seeded; skipping.")
+            return
 
-    # ── Generate Activities ─────────────────────────────────────────
-    activity_count = 0
-    for city, acts in ACTIVITY_DATA.items():
-        for seq, (name, category, price, duration, slot, rating, spots) in enumerate(acts, 1):
-            act_id = generate_activity_id(city, seq)
-            spots_left = rng.randint(3, spots)
+        logger.info("Seeding database...")
+        flight_count = _generate_flights_range(cursor, rng, start, end)
+        logger.info(f"  Flights: {flight_count}")
 
-            cursor.execute(
-                "INSERT INTO activities VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (act_id, city, name, category, price, duration, slot,
-                 '["mon","tue","wed","thu","fri","sat","sun"]',
-                 spots, spots_left, rating)
-            )
-            activity_count += 1
+        stay_count = 0
+        for city, hotels in STAY_DATA.items():
+            for seq, (name, area, category, price, rating, amenities) in enumerate(hotels, 1):
+                stay_id = generate_stay_id(city, seq)
+                rooms_total = rng.randint(10, 50)
+                rooms_left = rng.randint(3, rooms_total)
+                cursor.execute(
+                    "INSERT INTO stays VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (stay_id, city, name, area, category, price, rating,
+                     json.dumps(amenities), rooms_total, rooms_left)
+                )
+                stay_count += 1
+        logger.info(f"  Stays: {stay_count}")
 
-    logger.info(f"  Activities: {activity_count}")
+        activity_count = 0
+        for city, acts in ACTIVITY_DATA.items():
+            for seq, (name, category, price, duration, slot, rating, spots) in enumerate(acts, 1):
+                act_id = generate_activity_id(city, seq)
+                spots_left = rng.randint(3, spots)
+                cursor.execute(
+                    "INSERT INTO activities VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (act_id, city, name, category, price, duration, slot,
+                     '["mon","tue","wed","thu","fri","sat","sun"]',
+                     spots, spots_left, rating)
+                )
+                activity_count += 1
+        logger.info(f"  Activities: {activity_count}")
 
-    conn.commit()
     logger.info(f"Seed complete: {flight_count} flights, {stay_count} stays, {activity_count} activities")
+
+
+def extend_flight_window_if_needed(min_days_ahead: int = 45) -> int:
+    """Extend flight seed window up to today+120d if fewer than `min_days_ahead` days remain.
+    Never touches existing trips, bookings, or existing inventory counters.
+    Returns number of flights added.
+    """
+    from datetime import datetime as _dt
+    from db import atomic
+
+    today_ist = seed_start_date()
+    target_end = seed_end_date()
+
+    with atomic() as cursor:
+        row = cursor.execute("SELECT MAX(date) as max_date FROM flights").fetchone()
+        if not row or not row["max_date"]:
+            return 0
+        max_dt = _dt.strptime(row["max_date"], "%Y-%m-%d").date()
+        if (max_dt - today_ist).days >= min_days_ahead:
+            return 0
+
+        ext_start = max_dt + timedelta(days=1)
+        if ext_start > target_end:
+            return 0
+
+        rng = random.Random(SEED_RANDOM_SEED + 1)
+        added = _generate_flights_range(cursor, rng, ext_start, target_end)
+        logger.info(f"Extended flight window {ext_start}..{target_end}: added {added} flights")
+        return added
 
 
 if __name__ == "__main__":

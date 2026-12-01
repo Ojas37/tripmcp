@@ -2,6 +2,7 @@
 Database layer — SQLite connection, schema, and transaction helpers.
 """
 
+import os
 import sqlite3
 import logging
 import threading
@@ -139,6 +140,10 @@ def get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
                 conn.close()
             except Exception:
                 pass
+        if target_path != ":memory:":
+            parent = os.path.dirname(os.path.abspath(target_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
         conn = sqlite3.connect(target_path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL")

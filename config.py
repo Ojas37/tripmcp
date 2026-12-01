@@ -15,6 +15,7 @@ HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8000"))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "info")
 PUBLIC_DOMAIN = os.getenv("PUBLIC_DOMAIN", "")
+AUTO_RESET_ON_BOOT = os.getenv("AUTO_RESET_ON_BOOT", "false").strip().lower() in ("1", "true", "yes")
 
 # ── Supported Cities ────────────────────────────────────────────────
 CITIES = {

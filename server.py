@@ -876,11 +876,19 @@ def get_confirmation_text(
 # ── Startup ──────────────────────────────────────────────────────────
 
 def startup():
-    """Initialize DB and seed data on server start."""
+    """Initialize DB, seed data if empty (or reset if AUTO_RESET_ON_BOOT=true), and extend flight window."""
+    from seed import extend_flight_window_if_needed
+
     init_db()
-    if not is_seeded():
+    auto_reset = os.getenv("AUTO_RESET_ON_BOOT", "false").strip().lower() in ("1", "true", "yes")
+    if auto_reset and is_seeded():
+        logger.info("AUTO_RESET_ON_BOOT=true — wiping trips and reseeding...")
+        svc_reset_demo_data()
+    elif not is_seeded():
         logger.info("Database empty — seeding data...")
         seed_database()
+    else:
+        extend_flight_window_if_needed(min_days_ahead=45)
     logger.info("TripPilot server ready.")
 
 
@@ -888,12 +896,13 @@ def startup():
 
 @mcp.custom_route("/health", methods=["GET"])
 async def health_http(request):
-    """Plain HTTP /health endpoint for uptime monitoring. Not an MCP tool."""
+    """Plain HTTP /health endpoint for uptime monitoring. Fast, lightweight check."""
     from starlette.responses import JSONResponse
     try:
-        from db import query
-        count = query("SELECT COUNT(*) as cnt FROM flights")[0]["cnt"]
-        return JSONResponse({"status": "healthy", "flights_in_db": count})
+        from db import query_one
+        row = query_one("SELECT 1 AS ok")
+        seeded = query_one("SELECT 1 AS s FROM flights LIMIT 1") is not None
+        return JSONResponse({"status": "healthy", "db": bool(row), "seeded": seeded})
     except Exception as e:
         return JSONResponse({"status": "error", "detail": str(e)}, status_code=500)
 
