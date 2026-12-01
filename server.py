@@ -92,6 +92,27 @@ def _parse_bool(val, field_name: str) -> bool:
     raise TripError(ErrorCode.VALIDATION_ERROR, f"'{field_name}' must be true or false.")
 
 
+def _parse_str_list(val: str | list[str] | None, field_name: str) -> Optional[list[str]]:
+    """Coerce None, list[str], JSON-array string, or comma-separated string to list[str]."""
+    if val is None:
+        return None
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if str(x).strip()]
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return []
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except json.JSONDecodeError:
+                pass
+        return [p.strip() for p in s.split(",") if p.strip()]
+    raise TripError(ErrorCode.VALIDATION_ERROR, f"'{field_name}' must be a list of strings or a comma-separated string.")
+
+
 def _wrap(func, trip_id: Optional[str] = None):
     """Execute func(), catch all errors, return envelope dict."""
     try:
@@ -196,8 +217,8 @@ def create_trip(
     end_date: Annotated[str, Field(description="Trip end date in YYYY-MM-DD format")],
     budget: Annotated[int | float | str, Field(description="Total trip budget in whole rupees (e.g. 60000)")],
     traveller_count: Annotated[int | float | str, Field(description="Number of travellers (default 1)")] = 1,
-    likes: Annotated[Optional[list[str]], Field(description="Preference keywords to favour, e.g. ['beaches', 'culture']")] = None,
-    dislikes: Annotated[Optional[list[str]], Field(description="Keywords to avoid, e.g. ['early_flights', 'budget']")] = None,
+    likes: Annotated[str | list[str] | None, Field(description="Preference keywords to favour, e.g. ['beaches', 'culture'] or 'beaches, culture'")] = None,
+    dislikes: Annotated[str | list[str] | None, Field(description="Keywords to avoid, e.g. ['early_flights', 'budget'] or 'early_flights'")] = None,
 ) -> dict:
     """Create a new trip. THIS MUST BE THE FIRST TOOL YOU CALL before any search or booking.
 
@@ -211,7 +232,9 @@ def create_trip(
     def _run():
         b_int = _parse_int(budget, "budget")
         t_int = _parse_int(traveller_count, "traveller_count")
-        data = svc_create_trip(origin, destination, start_date, end_date, b_int, t_int, likes, dislikes)
+        likes_list = _parse_str_list(likes, "likes")
+        dislikes_list = _parse_str_list(dislikes, "dislikes")
+        data = svc_create_trip(origin, destination, start_date, end_date, b_int, t_int, likes_list, dislikes_list)
         trip_id = data["trip_id"]
         bud = get_budget(trip_id)
         return success_response(
@@ -232,8 +255,8 @@ def update_trip(
     budget: Annotated[Optional[int | float | str], Field(description="New total budget in rupees")] = None,
     start_date: Annotated[Optional[str], Field(description="New start date YYYY-MM-DD")] = None,
     end_date: Annotated[Optional[str], Field(description="New end date YYYY-MM-DD")] = None,
-    likes: Annotated[Optional[list[str]], Field(description="Replace the likes list")] = None,
-    dislikes: Annotated[Optional[list[str]], Field(description="Replace the dislikes list")] = None,
+    likes: Annotated[str | list[str] | None, Field(description="Replace the likes list (list, comma-separated string, or JSON array string)")] = None,
+    dislikes: Annotated[str | list[str] | None, Field(description="Replace the dislikes list (list, comma-separated string, or JSON array string)")] = None,
 ) -> dict:
     """Update a trip's budget, dates, or preferences. Only provide fields you want to change.
 
@@ -242,7 +265,9 @@ def update_trip(
     """
     def _run():
         b_int = _parse_int(budget, "budget") if budget is not None else None
-        trip, warnings = svc_update_trip(trip_id, b_int, start_date, end_date, likes, dislikes)
+        likes_list = _parse_str_list(likes, "likes")
+        dislikes_list = _parse_str_list(dislikes, "dislikes")
+        trip, warnings = svc_update_trip(trip_id, b_int, start_date, end_date, likes_list, dislikes_list)
         bud = get_budget(trip_id)
         return success_response(
             f"Trip {trip_id} updated.",
@@ -381,7 +406,7 @@ def search_activities(
 @mcp.tool()
 def compare_options(
     trip_id: Annotated[str, Field(description="Your trip ID")],
-    item_ids: Annotated[list[str], Field(description="2 to 4 item IDs from search results to compare (must all be the same type: all flights, all stays, or all activities)")],
+    item_ids: Annotated[str | list[str] | None, Field(description="2 to 4 item IDs from search results to compare (list, comma-separated string, or JSON array string)")] = None,
 ) -> dict:
     """Compare 2 to 4 flights, stays, or activities side by side.
 
@@ -390,10 +415,11 @@ def compare_options(
     Use IDs from search results only. Does not modify any state.
     """
     def _run():
-        result = svc_compare_options(trip_id, item_ids)
+        ids = _parse_str_list(item_ids, "item_ids") or []
+        result = svc_compare_options(trip_id, ids)
         bud = get_budget(trip_id)
         return success_response(
-            f"Compared {len(item_ids)} {result['item_type']}(s). Recommendation: {result['recommendation']}.",
+            f"Compared {len(ids)} {result['item_type']}(s). Recommendation: {result['recommendation']}.",
             data=result,
             budget=bud,
             next_hint=f"Call book_item with '{result['recommendation']}' to book the recommended option.",
@@ -719,8 +745,8 @@ def reset_demo_data() -> dict:
 def add_traveller(
     trip_id: Annotated[str, Field(description="Your trip ID")],
     name: Annotated[str, Field(description="Traveller's name")],
-    likes: Annotated[Optional[list[str]], Field(description="This traveller's preference keywords")] = None,
-    dislikes: Annotated[Optional[list[str]], Field(description="Keywords this traveller dislikes")] = None,
+    likes: Annotated[str | list[str] | None, Field(description="This traveller's preference keywords (list, comma-separated string, or JSON array string)")] = None,
+    dislikes: Annotated[str | list[str] | None, Field(description="Keywords this traveller dislikes (list, comma-separated string, or JSON array string)")] = None,
 ) -> dict:
     """Add a named traveller to a trip with their own preferences.
 
@@ -729,7 +755,9 @@ def add_traveller(
     This tool modifies state.
     """
     def _run():
-        result = svc_add_traveller(trip_id, name, likes, dislikes)
+        likes_list = _parse_str_list(likes, "likes")
+        dislikes_list = _parse_str_list(dislikes, "dislikes")
+        result = svc_add_traveller(trip_id, name, likes_list, dislikes_list)
         bud = get_budget(trip_id)
         return success_response(
             f"Traveller '{name}' added to trip {trip_id} as {result['traveller_id']}.",
@@ -746,8 +774,8 @@ def add_traveller(
 def set_traveller_preferences(
     trip_id: Annotated[str, Field(description="Your trip ID")],
     traveller_id: Annotated[str, Field(description="The traveller ID returned by add_traveller")],
-    likes: Annotated[Optional[list[str]], Field(description="Replace likes list for this traveller")] = None,
-    dislikes: Annotated[Optional[list[str]], Field(description="Replace dislikes list for this traveller")] = None,
+    likes: Annotated[str | list[str] | None, Field(description="Replace likes list (list, comma-separated string, or JSON array string)")] = None,
+    dislikes: Annotated[str | list[str] | None, Field(description="Replace dislikes list (list, comma-separated string, or JSON array string)")] = None,
 ) -> dict:
     """Set or update an individual traveller's likes and dislikes.
 
@@ -755,7 +783,9 @@ def set_traveller_preferences(
     This tool modifies state.
     """
     def _run():
-        result = svc_set_traveller_preferences(trip_id, traveller_id, likes, dislikes)
+        likes_list = _parse_str_list(likes, "likes")
+        dislikes_list = _parse_str_list(dislikes, "dislikes")
+        result = svc_set_traveller_preferences(trip_id, traveller_id, likes_list, dislikes_list)
         bud = get_budget(trip_id)
         return success_response(
             f"Preferences updated for traveller {result['name']} ({traveller_id}).",
