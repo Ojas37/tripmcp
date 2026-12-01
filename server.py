@@ -912,13 +912,34 @@ class _McpTrailingSlashMiddleware:
         await self.app(scope, receive, send)
 
 
+def build_allowed_hosts(public_domain_env: str) -> list[str]:
+    """Parse comma-separated PUBLIC_DOMAIN plus platform default hostnames."""
+    hosts = ["localhost", "localhost:*", "127.0.0.1", "127.0.0.1:*"]
+    candidates = [d.strip() for d in public_domain_env.split(",") if d.strip()]
+    for env_key in ("RENDER_EXTERNAL_HOSTNAME", "RAILWAY_PUBLIC_DOMAIN"):
+        val = os.getenv(env_key, "").strip()
+        if val:
+            candidates.append(val)
+    fly_app = os.getenv("FLY_APP_NAME", "").strip()
+    if fly_app:
+        candidates.append(f"{fly_app}.fly.dev")
+    for d in candidates:
+        if d not in hosts:
+            hosts.append(d)
+        if f"{d}:*" not in hosts:
+            hosts.append(f"{d}:*")
+    return hosts
+
+
 if __name__ == "__main__":
     from starlette.middleware import Middleware
     from starlette.middleware.cors import CORSMiddleware
 
     startup()
 
-    # Configure streamable-http for public deployment (stateless + JSON + proxy headers + CORS)
+    # IMPORTANT: Run exactly ONE worker/process.
+    # TripPilot uses thread-local SQLite connections and a process-local _write_lock
+    # (db.py); multiple worker processes would bypass _write_lock and race on SQLite writes.
     run_kwargs = {
         "transport": "streamable-http",
         "host": HOST,
@@ -926,7 +947,11 @@ if __name__ == "__main__":
         "log_level": LOG_LEVEL,
         "stateless_http": True,
         "json_response": True,
-        "uvicorn_config": {"proxy_headers": True, "forwarded_allow_ips": "*"},
+        "uvicorn_config": {
+            "proxy_headers": True,
+            "forwarded_allow_ips": "*",
+            "workers": 1,
+        },
         "middleware": [
             Middleware(_McpTrailingSlashMiddleware),
             Middleware(
@@ -939,8 +964,9 @@ if __name__ == "__main__":
     }
 
     if PUBLIC_DOMAIN:
-        logger.info(f"Configuring allowed_hosts for public domain: {PUBLIC_DOMAIN}")
-        run_kwargs["allowed_hosts"] = [PUBLIC_DOMAIN, f"{PUBLIC_DOMAIN}:*", "localhost", "127.0.0.1"]
+        allowed = build_allowed_hosts(PUBLIC_DOMAIN)
+        logger.info(f"Configuring allowed_hosts for public domain(s): {allowed}")
+        run_kwargs["allowed_hosts"] = allowed
     else:
         run_kwargs["host_origin_protection"] = False
 
