@@ -113,6 +113,19 @@ CREATE TABLE IF NOT EXISTS booking_participants (
     share_weight INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (booking_id, traveller_id)
 );
+
+CREATE TABLE IF NOT EXISTS email_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trip_id TEXT NOT NULL REFERENCES trips(id),
+    booking_id TEXT NOT NULL DEFAULT '',
+    sent_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('sent','failed','disabled')),
+    recipient_hash TEXT NOT NULL,
+    recipient_masked TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_email_log_trip ON email_log(trip_id, status);
+CREATE INDEX IF NOT EXISTS idx_email_log_recipient ON email_log(recipient_hash, sent_at);
+CREATE INDEX IF NOT EXISTS idx_email_log_sent_at ON email_log(sent_at, status);
 """
 
 # ── Connection Management (Thread-Safe) ───────────────────────────────
