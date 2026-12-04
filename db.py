@@ -116,7 +116,7 @@ CREATE TABLE IF NOT EXISTS booking_participants (
 
 CREATE TABLE IF NOT EXISTS email_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    trip_id TEXT NOT NULL REFERENCES trips(id),
+    trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
     booking_id TEXT NOT NULL DEFAULT '',
     sent_at TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('sent','failed','disabled')),

@@ -340,3 +340,22 @@ def test_describe_capabilities_mentions_optional_email_and_under_6kb():
     assert list(res["data"].keys())[0] == "workflow"
     conf = res["data"]["limitations"]["confirmations"].lower()
     assert "email" in conf and "optional" in conf
+
+
+def test_reset_demo_data_succeeds_after_email_log_write(monkeypatch):
+    def fake_post(url, headers=None, json=None, timeout=None):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.is_success = True
+        return resp
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setenv("EMAIL_ENABLED", "true")
+    monkeypatch.setenv("EMAIL_API_KEY", "re_secret")
+    monkeypatch.setenv("EMAIL_FROM", "TripPilot <noreply@example.com>")
+
+    tid, bk_id, _ = _setup_trip_with_booking()
+    assert server.send_confirmation_email(tid, "user@gmail.com", bk_id)["ok"] is True
+    reset_res = server.reset_demo_data()
+    assert reset_res["ok"] is True
+
