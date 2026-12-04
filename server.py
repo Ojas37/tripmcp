@@ -263,17 +263,25 @@ def update_trip(
     end_date: Annotated[Optional[str], Field(description="New end date YYYY-MM-DD")] = None,
     likes: Annotated[str | list[str] | None, Field(description="Replace the likes list (list, comma-separated string, or JSON array string)")] = None,
     dislikes: Annotated[str | list[str] | None, Field(description="Replace the dislikes list (list, comma-separated string, or JSON array string)")] = None,
+    traveller_count: Annotated[Optional[int | float | str], Field(description="New traveller count; atomically reprices active bookings with no change fee")] = None,
+    allow_over_budget: Annotated[bool | str, Field(description="Set to true ONLY if the user explicitly agrees to exceed budget when increasing traveller_count")] = False,
 ) -> dict:
-    """Update a trip's budget, dates, or preferences. Only provide fields you want to change.
+    """Update a trip's budget, dates, preferences, or traveller_count. Only provide fields you want to change.
 
+    If traveller_count changes and the trip has active bookings, all active bookings are repriced atomically
+    (no change fee) and rolled back if any item lacks inventory or exceeds budget.
     If the new budget is below what has already been spent, a warning is returned but the update succeeds.
     Returns the updated trip and the new budget status.
     """
     def _run():
         b_int = _parse_int(budget, "budget") if budget is not None else None
+        tc_int = _parse_int(traveller_count, "traveller_count") if traveller_count is not None else None
+        allow_ob = _parse_bool(allow_over_budget, "allow_over_budget")
         likes_list = _parse_str_list(likes, "likes")
         dislikes_list = _parse_str_list(dislikes, "dislikes")
-        trip, warnings = svc_update_trip(trip_id, b_int, start_date, end_date, likes_list, dislikes_list)
+        trip, warnings = svc_update_trip(
+            trip_id, b_int, start_date, end_date, likes_list, dislikes_list, tc_int, allow_ob
+        )
         bud = get_budget(trip_id)
         return success_response(
             f"Trip {trip_id} updated.",
@@ -360,8 +368,15 @@ def search_stays(
     def _run():
         mr = max(1, min(10, _parse_int(max_results, "max_results")))
         stays = svc_search_stays(trip_id, city, check_in, check_out, category, sort_by, mr)
+        trip = get_trip(trip_id)
         bud = get_budget(trip_id)
-        warnings = unsupported_preference_warnings(get_trip(trip_id)["preferences"])
+        warnings = unsupported_preference_warnings(trip["preferences"])
+        c_code = resolve_city(city)
+        if c_code and c_code != trip["destination"]:
+            warnings.append(
+                f"City {c_code} does not match your trip destination {trip['destination']}; "
+                "stays in other cities cannot be booked under this trip."
+            )
         if not stays:
             return success_response(
                 f"No available stays found in {city} for {check_in} to {check_out}.",
@@ -403,8 +418,15 @@ def search_activities(
     def _run():
         mr = max(1, min(15, _parse_int(max_results, "max_results")))
         activities = svc_search_activities(trip_id, city, date, category, sort_by, mr)
+        trip = get_trip(trip_id)
         bud = get_budget(trip_id)
-        warnings = unsupported_preference_warnings(get_trip(trip_id)["preferences"])
+        warnings = unsupported_preference_warnings(trip["preferences"])
+        c_code = resolve_city(city)
+        if c_code and c_code != trip["destination"]:
+            warnings.append(
+                f"City {c_code} does not match your trip destination {trip['destination']}; "
+                "activities in other cities cannot be booked under this trip."
+            )
         if not activities:
             return success_response(
                 f"No activities found in {city}" + (f" in category '{category}'" if category else "") + ".",
@@ -643,10 +665,55 @@ def get_trip_summary(
             warnings.append("⚠ BUDGET RECONCILIATION FAILED — contact support.")
         warnings.extend(it_warnings)
 
+        compact_inactive = [
+            {
+                "id": b["id"],
+                "type": b["item_type"],
+                "name": b.get("item_name", b["item_id"]),
+                "price": b["price"],
+                "refund": b.get("refund_amount", 0),
+                "fee": b.get("fee_kept", 0) + b.get("ledger", {}).get("fee", 0),
+            }
+            for b in inactive
+        ]
+
+        from db import query
+        ledger_totals_rows = query(
+            "SELECT kind, COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total "
+            "FROM ledger_entries WHERE trip_id=? GROUP BY kind",
+            (trip_id,),
+        )
+        totals = {"charges": 0, "refunds": 0, "fees": 0}
+        total_entries = 0
+        for r in ledger_totals_rows:
+            total_entries += r["cnt"]
+            if r["kind"] == "charge":
+                totals["charges"] = r["total"]
+            elif r["kind"] == "refund":
+                totals["refunds"] = r["total"]
+            elif r["kind"] == "fee":
+                totals["fees"] = r["total"]
+
+        recent_rows = query(
+            "SELECT id, booking_id, kind, amount, note FROM ledger_entries "
+            "WHERE trip_id=? ORDER BY id DESC LIMIT 15",
+            (trip_id,),
+        )
+        recent_entries = [dict(r) for r in reversed(recent_rows)]
+
         data = {
             "trip": trip,
             "active_bookings": active,
-            "cancelled_or_replaced_bookings": inactive,
+            "cancelled_or_replaced_bookings": compact_inactive,
+            "ledger_summary": {
+                "entries": recent_entries,
+                "total_entries": total_entries,
+                "totals": totals,
+                "note": (
+                    f"Showing last {len(recent_entries)} of {total_entries} ledger entries. "
+                    "Use get_booking(trip_id, booking_id) to inspect a specific booking's ledger entries."
+                ),
+            },
             "itinerary": days,
             "booking_counts": {
                 "active": len(active),
@@ -784,11 +851,21 @@ def add_traveller(
         likes_list = _parse_str_list(likes, "likes")
         dislikes_list = _parse_str_list(dislikes, "dislikes")
         result = svc_add_traveller(trip_id, name, likes_list, dislikes_list)
+        trip = get_trip(trip_id)
         bud = get_budget(trip_id)
+        from db import query_one
+        reg_cnt = query_one("SELECT COUNT(*) AS cnt FROM travellers WHERE trip_id=?", (trip_id,))["cnt"]
+        warnings = []
+        if reg_cnt > trip["traveller_count"]:
+            warnings.append(
+                f"{reg_cnt} travellers are registered, exceeding trip.traveller_count ({trip['traveller_count']}). "
+                f"Call update_trip(trip_id='{trip_id}', traveller_count={reg_cnt}) to update booking headcount and reprice active bookings."
+            )
         return success_response(
             f"Traveller '{name}' added to trip {trip_id} as {result['traveller_id']}.",
             data=result,
             budget=bud,
+            warnings=warnings,
             next_hint="Add more travellers or call split_costs to calculate cost splitting.",
         )
     return _wrap(_run, trip_id)

@@ -131,8 +131,12 @@ def update_trip(
     end_date: Optional[str] = None,
     likes: Optional[list] = None,
     dislikes: Optional[list] = None,
-) -> dict:
-    """Update trip fields. Returns updated trip dict."""
+    traveller_count: Optional[int] = None,
+    allow_over_budget: bool = False,
+) -> tuple[dict, list[str]]:
+    """Update trip fields. If traveller_count changes, atomically reprice all active bookings
+    with no change fee (refund old + charge new) and rollback everything if any item fails.
+    """
     trip = get_trip(trip_id)  # raises if not found
 
     updates = {}
@@ -142,6 +146,12 @@ def update_trip(
         if budget <= 0:
             raise TripError(ErrorCode.VALIDATION_ERROR, "Budget must be positive.")
         updates["budget"] = budget
+
+    if traveller_count is not None:
+        if traveller_count <= 0:
+            raise TripError(ErrorCode.VALIDATION_ERROR, "Traveller count must be at least 1.")
+        if traveller_count != trip["traveller_count"]:
+            updates["traveller_count"] = traveller_count
 
     if start_date is not None or end_date is not None:
         new_start = start_date or trip["start_date"]
@@ -166,9 +176,127 @@ def update_trip(
         updates["preferences"] = json.dumps(prefs)
 
     if updates:
-        set_clause = ", ".join(f"{k} = ?" for k in updates)
-        values = list(updates.values()) + [trip_id]
+        from services.ledger import get_budget, append_entry, KIND_CHARGE, KIND_REFUND
+        from helpers import generate_booking_id, nights_between, rooms_needed
+
+        bud_before = get_budget(trip_id)
+        effective_budget = updates.get("budget", trip["budget"])
+        new_tc = updates.get("traveller_count")
+
         with atomic() as cur:
+            if new_tc is not None:
+                active_bks = cur.execute(
+                    "SELECT * FROM bookings WHERE trip_id=? AND status='active' ORDER BY created_at",
+                    (trip_id,),
+                ).fetchall()
+                net_delta = 0
+                now = datetime.utcnow().isoformat()
+
+                for bk in active_bks:
+                    bk = dict(bk)
+                    old_tc = bk["traveller_count"]
+                    old_price = bk["price"]
+                    itype = bk["item_type"]
+                    item_id = bk["item_id"]
+
+                    if itype == "flight":
+                        fl = cur.execute("SELECT price_per_person FROM flights WHERE id=?", (item_id,)).fetchone()
+                        if not fl:
+                            raise TripError(ErrorCode.NOT_FOUND, f"Flight '{item_id}' not found.")
+                        new_price = fl["price_per_person"] * new_tc
+                        delta = new_tc - old_tc
+                        if delta > 0:
+                            cur.execute(
+                                "UPDATE flights SET seats_left = seats_left - ? WHERE id=? AND seats_left >= ?",
+                                (delta, item_id, delta),
+                            )
+                            if cur.rowcount == 0:
+                                raise TripError(
+                                    ErrorCode.SOLD_OUT,
+                                    f"Cannot increase to {new_tc} travellers: flight '{item_id}' does not have {delta} extra seat(s).",
+                                    next_hint="Cancel or change this flight first, or choose fewer travellers.",
+                                )
+                        elif delta < 0:
+                            cur.execute(
+                                "UPDATE flights SET seats_left = seats_left + ? WHERE id=?",
+                                (-delta, item_id),
+                            )
+                    elif itype == "stay":
+                        st = cur.execute("SELECT price_per_night FROM stays WHERE id=?", (item_id,)).fetchone()
+                        if not st:
+                            raise TripError(ErrorCode.NOT_FOUND, f"Stay '{item_id}' not found.")
+                        nights = nights_between(bk["check_in"], bk["check_out"])
+                        old_rooms = rooms_needed(old_tc)
+                        new_rooms = rooms_needed(new_tc)
+                        new_price = st["price_per_night"] * nights * new_rooms
+                        delta_rooms = new_rooms - old_rooms
+                        if delta_rooms > 0:
+                            cur.execute(
+                                "UPDATE stays SET rooms_left = rooms_left - ? WHERE id=? AND rooms_left >= ?",
+                                (delta_rooms, item_id, delta_rooms),
+                            )
+                            if cur.rowcount == 0:
+                                raise TripError(
+                                    ErrorCode.SOLD_OUT,
+                                    f"Cannot increase to {new_tc} travellers: stay '{item_id}' does not have {delta_rooms} extra room(s).",
+                                    next_hint="Cancel or change this stay first, or choose fewer travellers.",
+                                )
+                        elif delta_rooms < 0:
+                            cur.execute(
+                                "UPDATE stays SET rooms_left = rooms_left + ? WHERE id=?",
+                                (-delta_rooms, item_id),
+                            )
+                    else:  # activity
+                        ac = cur.execute("SELECT price_per_person FROM activities WHERE id=?", (item_id,)).fetchone()
+                        if not ac:
+                            raise TripError(ErrorCode.NOT_FOUND, f"Activity '{item_id}' not found.")
+                        new_price = ac["price_per_person"] * new_tc
+                        delta = new_tc - old_tc
+                        if delta > 0:
+                            cur.execute(
+                                "UPDATE activities SET spots_left = spots_left - ? WHERE id=? AND spots_left >= ?",
+                                (delta, item_id, delta),
+                            )
+                            if cur.rowcount == 0:
+                                raise TripError(
+                                    ErrorCode.SOLD_OUT,
+                                    f"Cannot increase to {new_tc} travellers: activity '{item_id}' does not have {delta} extra spot(s).",
+                                    next_hint="Cancel or change this activity first, or choose fewer travellers.",
+                                )
+                        elif delta < 0:
+                            cur.execute(
+                                "UPDATE activities SET spots_left = spots_left + ? WHERE id=?",
+                                (-delta, item_id),
+                            )
+
+                    new_bk_id = generate_booking_id(cur)
+                    cur.execute("UPDATE bookings SET status='replaced' WHERE id=?", (bk["id"],))
+                    cur.execute(
+                        "INSERT INTO bookings (id,trip_id,item_type,item_id,status,price,traveller_count,check_in,check_out,date,parent_booking_id,created_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (new_bk_id, trip_id, itype, item_id, "active", new_price, new_tc,
+                         bk["check_in"], bk["check_out"], bk["date"], bk["id"], now),
+                    )
+                    append_entry(
+                        trip_id, bk["id"], KIND_REFUND, old_price,
+                        f"Traveller count update ({old_tc}->{new_tc}): refund old {itype} {bk['id']}", cur,
+                    )
+                    append_entry(
+                        trip_id, new_bk_id, KIND_CHARGE, new_price,
+                        f"Traveller count update ({old_tc}->{new_tc}): charge {itype} {item_id} (no change fee)", cur,
+                    )
+                    net_delta += (new_price - old_price)
+
+                if net_delta > 0 and not allow_over_budget and bud_before and (bud_before.spent + net_delta > effective_budget):
+                    shortfall = (bud_before.spent + net_delta) - effective_budget
+                    raise TripError(
+                        ErrorCode.OVER_BUDGET,
+                        f"Updating to {new_tc} travellers adds {format_inr(net_delta)}, exceeding budget by {format_inr(shortfall)}.",
+                        next_hint="Call update_trip again with allow_over_budget=true if the user agrees.",
+                    )
+
+            set_clause = ", ".join(f"{k} = ?" for k in updates)
+            values = list(updates.values()) + [trip_id]
             cur.execute(f"UPDATE trips SET {set_clause} WHERE id = ?", values)
 
     # Check if new budget is below current spending (warning, not rejection)
