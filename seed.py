@@ -4,6 +4,7 @@ Generates flights, stays, and activities for 8 Indian cities.
 Uses a fixed random seed so data is identical on every run.
 """
 
+import hashlib
 import json
 import math
 import random
@@ -20,30 +21,43 @@ import logging
 logger = logging.getLogger("trippilot.seed")
 
 FLIGHTS_PER_ROUTE_PER_DAY = 3
+FLIGHT_GEN_VERSION = "2"
 
 
-# ── Flight Templates ────────────────────────────────────────────────
-# Deliberately varied: cheap early, mid-price mid-morning, premium noon, red-eye
+# ── Flight Templates (Stratified by Tier & Time Window) ─────────────
 
-FLIGHT_TEMPLATES = [
-    # (departure_time, arrival_time_offset_min, price_tier, tags)
-    ("05:30", 70, "cheap",    ["cheapest", "red_eye"]),
-    ("06:45", 75, "cheap",    ["early_morning"]),
-    ("08:15", 70, "mid",      []),
-    ("10:00", 65, "mid",      []),
-    ("11:40", 70, "mid_high", ["best_value"]),
-    ("14:00", 75, "premium",  ["afternoon"]),
-    ("17:30", 70, "mid_high", ["evening"]),
-    ("20:00", 80, "mid",      ["late_evening"]),
-    ("23:00", 90, "cheap",    ["red_eye"]),
+CHEAP_FLIGHT_TEMPLATES = [
+    ("05:30", 70, "cheap", ["cheapest", "red_eye"]),
+    ("06:45", 75, "cheap", ["early_morning"]),
+    ("23:00", 90, "cheap", ["red_eye"]),
 ]
 
+MIDDAY_FLIGHT_TEMPLATES = [
+    ("10:00", 65, "mid",      []),
+    ("11:40", 70, "mid_high", ["best_value"]),
+    ("13:15", 70, "mid_high", ["best_value"]),
+]
+
+PREMIUM_FLIGHT_TEMPLATES = [
+    ("14:30", 75, "premium", ["afternoon"]),
+    ("17:30", 70, "premium", ["evening"]),
+    ("19:45", 80, "premium", ["evening"]),
+]
+
+FLIGHT_TEMPLATES = CHEAP_FLIGHT_TEMPLATES + MIDDAY_FLIGHT_TEMPLATES + PREMIUM_FLIGHT_TEMPLATES
+
 PRICE_TIERS = {
-    "cheap":    (2800, 3500),
-    "mid":      (3800, 4500),
-    "mid_high": (4200, 5200),
-    "premium":  (5500, 6500),
+    "cheap":    (3100, 3900),
+    "mid":      (4300, 5000),
+    "mid_high": (4600, 5500),
+    "premium":  (6000, 7400),
 }
+
+
+def _stable_route_date_hash(origin: str, dest: str, d_str: str) -> int:
+    """Deterministic cross-process hash of (origin, dest, date)."""
+    digest = hashlib.sha256(f"{origin}:{dest}:{d_str}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big")
 
 
 def _distance_km(origin: str, dest: str) -> float:
@@ -445,14 +459,22 @@ def _build_activities_for_city(code: str, rng: random.Random) -> list[tuple]:
     return rows
 
 
+def _ensure_schema_meta(cursor):
+    """Create schema_meta table if missing (used for idempotent catalog/flight migrations)."""
+    cursor.execute(
+        "CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+
+
 def _generate_flights_range(
     cursor,
     rng: random.Random,
     start_dt: date,
     end_dt: date,
     pairs: list[tuple[str, str]] | None = None,
+    skip_route_dates: set[tuple[str, str, str]] | None = None,
 ) -> int:
-    """Insert flights for ordered city pairs from start_dt to end_dt (inclusive) using executemany."""
+    """Insert stratified 3-flight bundles (cheap, mid-day, premium) per route-day using executemany."""
     if pairs is None:
         city_codes = list(CITIES.keys())
         pairs = [(o, d) for o in city_codes for d in city_codes if o != d]
@@ -463,25 +485,54 @@ def _generate_flights_range(
 
     date_strs = [(start_dt + timedelta(days=i)).isoformat() for i in range(num_days)]
     flight_rows: list[tuple] = []
+    skip = skip_route_dates or set()
+
+    cheap_low, cheap_high = PRICE_TIERS["cheap"]
+    prem_low, prem_high = PRICE_TIERS["premium"]
+    cheap_span = (cheap_high - cheap_low) // 100 + 1
+    prem_span = (prem_high - prem_low) // 100 + 1
 
     for origin, dest in pairs:
         multiplier = _distance_multiplier(origin, dest)
-        templates = rng.sample(FLIGHT_TEMPLATES, FLIGHTS_PER_ROUTE_PER_DAY)
+        for d_idx, d_str in enumerate(date_strs):
+            if (origin, dest, d_str) in skip:
+                continue
 
-        for seq, (dep_time, offset, price_tier, base_tags) in enumerate(templates, 1):
-            low, high = PRICE_TIERS[price_tier]
-            tags_json = json.dumps(base_tags)
-            for d_str in date_strs:
-                base_price = rng.randint(low, high)
-                price = round(int(base_price * multiplier) / 100) * 100
+            h = _stable_route_date_hash(origin, dest, d_str)
+            t_cheap = CHEAP_FLIGHT_TEMPLATES[h % len(CHEAP_FLIGHT_TEMPLATES)]
+            t_mid = MIDDAY_FLIGHT_TEMPLATES[(h >> 8) % len(MIDDAY_FLIGHT_TEMPLATES)]
+            t_prem = PREMIUM_FLIGHT_TEMPLATES[(h >> 16) % len(PREMIUM_FLIGHT_TEMPLATES)]
+
+            mid_low, mid_high = PRICE_TIERS[t_mid[2]]
+            mid_span = (mid_high - mid_low) // 100 + 1
+
+            base_cheap = cheap_low + ((h >> 24) % cheap_span) * 100
+            base_mid = mid_low + ((h >> 32) % mid_span) * 100
+            base_prem = prem_low + ((h >> 40) % prem_span) * 100
+
+            p_cheap = round(int(base_cheap * multiplier) / 100) * 100
+            p_mid = round(int(base_mid * multiplier) / 100) * 100
+            p_prem = round(int(base_prem * multiplier) / 100) * 100
+
+            if p_mid <= p_cheap:
+                p_mid = p_cheap + 200
+            if p_prem <= p_mid:
+                p_prem = p_mid + 300
+
+            bundle = ((t_cheap, p_cheap), (t_mid, p_mid), (t_prem, p_prem))
+            for seq, ((dep_time, offset, _tier, base_tags), price) in enumerate(bundle, 1):
                 arrival = _calc_arrival(dep_time, offset + rng.randint(-10, 10))
                 seats = rng.choice([40, 60, 80, 120, 150, 180])
-                seats_left = rng.randint(0, seats) if rng.random() < 0.1 else rng.randint(5, seats)
+                seats_left = (
+                    rng.randint(0, seats)
+                    if (d_idx > 0 and rng.random() < 0.08)
+                    else rng.randint(5, seats)
+                )
                 flight_id = generate_flight_id(origin, dest, d_str, seq)
-                airline = rng.choice(AIRLINES)
+                airline = AIRLINES[(h >> (44 + seq * 3)) % len(AIRLINES)]
                 flight_rows.append((
                     flight_id, origin, dest, d_str, dep_time, arrival,
-                    airline, price, seats, seats_left, tags_json,
+                    airline, price, seats, seats_left, json.dumps(base_tags),
                 ))
 
     cursor.executemany(
@@ -500,6 +551,7 @@ def seed_database():
     end = seed_end_date()
 
     with atomic() as cursor:
+        _ensure_schema_meta(cursor)
         existing = cursor.execute("SELECT COUNT(*) as cnt FROM flights").fetchone()
         if existing and existing["cnt"] > 0:
             logger.info("Database already seeded; skipping.")
@@ -523,14 +575,18 @@ def seed_database():
             "INSERT INTO activities VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             activity_rows,
         )
+        cursor.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('flight_gen_version', ?)",
+            (FLIGHT_GEN_VERSION,),
+        )
         logger.info(f"  Stays: {len(stay_rows)}, Activities: {len(activity_rows)}")
 
     logger.info(f"Seed complete: {flight_count} flights, {len(stay_rows)} stays, {len(activity_rows)} activities")
 
 
 def migrate_catalog_if_needed() -> dict:
-    """Incrementally add missing cities, stays, activities, and routes to an existing DB.
-    Never modifies existing trips, bookings, ledger entries, or existing inventory counters.
+    """Incrementally add missing cities/stays/activities and run one-time v2 flight migration.
+    Never modifies existing trips, bookings, ledger entries, or booked flights.
     """
     from db import atomic
 
@@ -542,8 +598,10 @@ def migrate_catalog_if_needed() -> dict:
     added_activities = 0
     added_flights = 0
     new_cities = set()
+    flight_v2_migrated = False
 
     with atomic() as cursor:
+        _ensure_schema_meta(cursor)
         existing_stay_cities = {
             r["city"] for r in cursor.execute("SELECT DISTINCT city FROM stays").fetchall()
         }
@@ -569,28 +627,57 @@ def migrate_catalog_if_needed() -> dict:
             cursor.executemany("INSERT OR IGNORE INTO activities VALUES (?,?,?,?,?,?,?,?,?,?,?)", act_rows)
             added_activities = len(act_rows)
 
-        existing_pairs = {
-            (r["origin"], r["destination"])
-            for r in cursor.execute(
-                "SELECT DISTINCT origin, destination FROM flights WHERE date = ?",
-                (today_ist.isoformat(),),
-            ).fetchall()
-        }
-        all_pairs = [(o, d) for o in CITIES for d in CITIES if o != d]
-        missing_pairs = [p for p in all_pairs if p not in existing_pairs]
-        if missing_pairs:
-            added_flights = _generate_flights_range(cursor, rng, today_ist, target_end, pairs=missing_pairs)
+        ver_row = cursor.execute(
+            "SELECT value FROM schema_meta WHERE key = 'flight_gen_version'"
+        ).fetchone()
+        current_ver = ver_row["value"] if ver_row else None
 
-    if added_stays or added_activities or added_flights:
+        if current_ver != FLIGHT_GEN_VERSION:
+            # One-time stratified flight upgrade: preserve any flight referenced by any booking
+            booked_route_dates = {
+                (r["origin"], r["destination"], r["date"])
+                for r in cursor.execute(
+                    "SELECT DISTINCT f.origin, f.destination, f.date "
+                    "FROM flights f "
+                    "JOIN bookings b ON b.item_id = f.id AND b.item_type = 'flight'"
+                ).fetchall()
+            }
+            cursor.execute(
+                "DELETE FROM flights "
+                "WHERE id NOT IN (SELECT DISTINCT item_id FROM bookings WHERE item_type = 'flight')"
+            )
+            added_flights = _generate_flights_range(
+                cursor, rng, today_ist, target_end, skip_route_dates=booked_route_dates
+            )
+            cursor.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('flight_gen_version', ?)",
+                (FLIGHT_GEN_VERSION,),
+            )
+            flight_v2_migrated = True
+        else:
+            existing_pairs = {
+                (r["origin"], r["destination"])
+                for r in cursor.execute(
+                    "SELECT DISTINCT origin, destination FROM flights WHERE date = ?",
+                    (today_ist.isoformat(),),
+                ).fetchall()
+            }
+            all_pairs = [(o, d) for o in CITIES for d in CITIES if o != d]
+            missing_pairs = [p for p in all_pairs if p not in existing_pairs]
+            if missing_pairs:
+                added_flights = _generate_flights_range(cursor, rng, today_ist, target_end, pairs=missing_pairs)
+
+    if added_stays or added_activities or added_flights or flight_v2_migrated:
         logger.info(
-            f"Catalog migration added {len(new_cities)} cities: "
-            f"{added_stays} stays, {added_activities} activities, {added_flights} flights."
+            f"Catalog migration: cities={len(new_cities)}, stays={added_stays}, "
+            f"activities={added_activities}, flights={added_flights}, v2={flight_v2_migrated}."
         )
     return {
         "cities_added": len(new_cities),
         "stays": added_stays,
         "activities": added_activities,
         "flights": added_flights,
+        "flight_v2_migrated": flight_v2_migrated,
     }
 
 
