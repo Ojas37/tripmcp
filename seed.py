@@ -5,11 +5,12 @@ Uses a fixed random seed so data is identical on every run.
 """
 
 import json
+import math
 import random
 from datetime import date, timedelta
 
 from config import (
-    CITIES, AIRLINES, SEED_RANDOM_SEED, ACTIVITY_CATEGORIES,
+    CITIES, CITY_CATALOG, AIRLINES, SEED_RANDOM_SEED, ACTIVITY_CATEGORIES,
     seed_start_date, seed_end_date,
 )
 from helpers import generate_flight_id, generate_stay_id, generate_activity_id
@@ -17,6 +18,8 @@ from db import get_connection, init_db, is_seeded
 
 import logging
 logger = logging.getLogger("trippilot.seed")
+
+FLIGHTS_PER_ROUTE_PER_DAY = 3
 
 
 # ── Flight Templates ────────────────────────────────────────────────
@@ -35,48 +38,6 @@ FLIGHT_TEMPLATES = [
     ("23:00", 90, "cheap",    ["red_eye"]),
 ]
 
-# Base prices per route tier (varies by distance)
-ROUTE_TIERS = {
-    # (origin, dest) -> tier multiplier
-    # Short routes
-    "short": 1.0,
-    "medium": 1.4,
-    "long": 1.8,
-}
-
-# City pair distances (symmetric)
-CITY_DISTANCES = {
-    frozenset({"BOM", "GOI"}): "short",
-    frozenset({"BOM", "DEL"}): "medium",
-    frozenset({"BOM", "BLR"}): "medium",
-    frozenset({"BOM", "JAI"}): "medium",
-    frozenset({"BOM", "COK"}): "medium",
-    frozenset({"BOM", "UDR"}): "medium",
-    frozenset({"BOM", "MNL"}): "long",
-    frozenset({"DEL", "GOI"}): "medium",
-    frozenset({"DEL", "BLR"}): "medium",
-    frozenset({"DEL", "JAI"}): "short",
-    frozenset({"DEL", "COK"}): "long",
-    frozenset({"DEL", "UDR"}): "short",
-    frozenset({"DEL", "MNL"}): "medium",
-    frozenset({"BLR", "GOI"}): "short",
-    frozenset({"BLR", "COK"}): "short",
-    frozenset({"BLR", "JAI"}): "medium",
-    frozenset({"BLR", "UDR"}): "medium",
-    frozenset({"BLR", "MNL"}): "long",
-    frozenset({"GOI", "DEL"}): "medium",
-    frozenset({"GOI", "COK"}): "short",
-    frozenset({"GOI", "JAI"}): "medium",
-    frozenset({"GOI", "UDR"}): "medium",
-    frozenset({"GOI", "MNL"}): "long",
-    frozenset({"JAI", "COK"}): "long",
-    frozenset({"JAI", "UDR"}): "short",
-    frozenset({"JAI", "MNL"}): "medium",
-    frozenset({"COK", "UDR"}): "long",
-    frozenset({"COK", "MNL"}): "long",
-    frozenset({"UDR", "MNL"}): "medium",
-}
-
 PRICE_TIERS = {
     "cheap":    (2800, 3500),
     "mid":      (3800, 4500),
@@ -84,12 +45,25 @@ PRICE_TIERS = {
     "premium":  (5500, 6500),
 }
 
-TIER_MULTIPLIERS = {"short": 1.0, "medium": 1.3, "long": 1.7}
+
+def _distance_km(origin: str, dest: str) -> float:
+    """Great-circle Haversine distance in km between two catalog cities."""
+    o = CITY_CATALOG.get(origin)
+    d = CITY_CATALOG.get(dest)
+    if not o or not d:
+        return 900.0
+    lat1, lon1 = math.radians(o["lat"]), math.radians(o["lon"])
+    lat2, lon2 = math.radians(d["lat"]), math.radians(d["lon"])
+    dlat = lat2 - lat1
+    dlon = lon2 - lon1
+    a = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    return 6371.0 * 2.0 * math.asin(min(1.0, math.sqrt(a)))
 
 
-def _get_route_tier(origin: str, dest: str) -> str:
-    key = frozenset({origin, dest})
-    return CITY_DISTANCES.get(key, "medium")
+def _distance_multiplier(origin: str, dest: str) -> float:
+    """Scale flight price smoothly by distance proxy (BOM->GOI < BOM->LEH)."""
+    km = _distance_km(origin, dest)
+    return max(1.0, round(0.85 + (km / 950.0), 2))
 
 
 def _calc_arrival(dep_time: str, offset_min: int) -> str:
@@ -292,45 +266,229 @@ ACTIVITY_DATA = {
 }
 
 
-def _generate_flights_range(cursor, rng: random.Random, start_dt: date, end_dt: date) -> int:
-    """Insert flights for all city pairs from start_dt to end_dt (inclusive)."""
-    city_codes = list(CITIES.keys())
-    flight_count = 0
-    for origin in city_codes:
-        for dest in city_codes:
-            if origin == dest:
-                continue
+# ── Template Generators for Expanded Cities ──────────────────────────
 
-            route_tier = _get_route_tier(origin, dest)
-            multiplier = TIER_MULTIPLIERS[route_tier]
+_STAY_TEMPLATES_BY_TYPE = {
+    "beach": [
+        ("{city} Coastal Grand Resort", "beachfront", "premium", 6200, 4.7, ["pool", "spa", "beach_access", "restaurant", "wifi"]),
+        ("{city} Palms Luxury Suites", "beachfront", "premium", 5400, 4.5, ["pool", "beach_access", "breakfast", "wifi"]),
+        ("{city} Bayfront Boutique", "beachfront", "mid", 3400, 4.3, ["beach_access", "breakfast", "wifi", "pool"]),
+        ("{city} Shoreline Inn", "beachfront", "mid", 2900, 4.1, ["beach_access", "restaurant", "wifi"]),
+        ("{city} Harbour View Hotel", "city_centre", "mid", 2600, 4.0, ["restaurant", "wifi", "parking"]),
+        ("{city} Coral Garden Stay", "city_centre", "mid", 2400, 3.9, ["wifi", "garden", "breakfast"]),
+        ("{city} Backpacker Beach Hostel", "beachfront", "budget", 1100, 3.4, ["beach_access", "wifi"]),
+        ("{city} Central Budget Inn", "city_centre", "budget", 1000, 3.2, ["wifi", "parking"]),
+        ("{city} Airport Transit Lodge", "near_airport", "budget", 1400, 3.5, ["wifi", "shuttle"]),
+    ],
+    "hill": [
+        ("{city} Pine Ridge Resort", "city_centre", "premium", 5800, 4.7, ["mountain_view", "spa", "restaurant", "wifi", "bonfire"]),
+        ("{city} Cloudscape Retreat", "city_centre", "premium", 5000, 4.5, ["mountain_view", "pool", "breakfast", "wifi"]),
+        ("{city} Mall Road Heritage Inn", "city_centre", "mid", 2800, 4.3, ["mountain_view", "heritage_building", "wifi", "breakfast"]),
+        ("{city} Mist Valley Cottage", "city_centre", "mid", 2400, 4.2, ["mountain_view", "garden", "wifi"]),
+        ("{city} Cedar View Hotel", "city_centre", "mid", 2200, 4.0, ["mountain_view", "restaurant", "wifi"]),
+        ("{city} Tea Estate Bungalow", "city_centre", "mid", 3000, 4.4, ["garden", "breakfast", "wifi"]),
+        ("{city} Hilltop Backpackers", "city_centre", "budget", 900, 3.4, ["wifi", "bonfire"]),
+        ("{city} Ridge Budget Lodge", "city_centre", "budget", 1100, 3.2, ["wifi"]),
+        ("{city} Valley Transit Stay", "near_airport", "budget", 1300, 3.5, ["wifi", "parking"]),
+    ],
+    "heritage": [
+        ("{city} Royal Haveli Palace", "city_centre", "premium", 6000, 4.8, ["heritage_building", "pool", "spa", "restaurant", "wifi"]),
+        ("{city} Grand Heritage Resort", "city_centre", "premium", 5200, 4.6, ["heritage_building", "pool", "restaurant", "wifi"]),
+        ("{city} Old Town Courtyard Inn", "city_centre", "mid", 2800, 4.3, ["heritage_building", "rooftop", "wifi", "breakfast"]),
+        ("{city} Fort View Boutique", "city_centre", "mid", 3100, 4.2, ["fort_view", "restaurant", "wifi"]),
+        ("{city} Central Residency", "city_centre", "mid", 2400, 4.0, ["restaurant", "wifi", "parking"]),
+        ("{city} Garden Pavilion Hotel", "city_centre", "mid", 2200, 3.9, ["garden", "wifi", "breakfast"]),
+        ("{city} Heritage Backpacker Stay", "city_centre", "budget", 950, 3.3, ["wifi"]),
+        ("{city} Bazaar Budget Inn", "city_centre", "budget", 1100, 3.1, ["wifi", "parking"]),
+        ("{city} Station Comfort Lodge", "near_airport", "budget", 1300, 3.4, ["wifi", "shuttle"]),
+    ],
+    "spiritual": [
+        ("{city} Riverfront Sanctuary", "city_centre", "premium", 5200, 4.7, ["spa", "garden", "restaurant", "wifi", "breakfast"]),
+        ("{city} Sacred Grove Resort", "city_centre", "premium", 4600, 4.5, ["pool", "spa", "wifi", "restaurant"]),
+        ("{city} Ghat View Heritage Inn", "city_centre", "mid", 2600, 4.4, ["heritage_building", "rooftop", "wifi", "breakfast"]),
+        ("{city} Serenity Wellness Stay", "city_centre", "mid", 2400, 4.2, ["garden", "wifi", "breakfast"]),
+        ("{city} Ashram Lane Boutique", "city_centre", "mid", 2000, 4.1, ["wifi", "garden"]),
+        ("{city} Pilgrim Comfort Hotel", "city_centre", "mid", 1800, 3.9, ["restaurant", "wifi", "parking"]),
+        ("{city} Spiritual Hostel", "city_centre", "budget", 850, 3.4, ["wifi"]),
+        ("{city} Old City Budget Lodge", "city_centre", "budget", 950, 3.2, ["wifi"]),
+        ("{city} Highway Transit Inn", "near_airport", "budget", 1200, 3.5, ["wifi", "shuttle"]),
+    ],
+    "nature": [
+        ("{city} Expedition Luxury Camp", "city_centre", "premium", 6500, 4.7, ["mountain_view", "spa", "restaurant", "wifi", "bonfire"]),
+        ("{city} Alpine Panorama Resort", "city_centre", "premium", 5400, 4.5, ["mountain_view", "restaurant", "wifi", "breakfast"]),
+        ("{city} Eco Valley Lodge", "city_centre", "mid", 3200, 4.3, ["mountain_view", "garden", "wifi", "breakfast"]),
+        ("{city} Trailhead Boutique", "city_centre", "mid", 2800, 4.2, ["wifi", "bonfire", "restaurant"]),
+        ("{city} Monastery View Inn", "city_centre", "mid", 2500, 4.0, ["mountain_view", "wifi"]),
+        ("{city} Meadow Retreat", "city_centre", "mid", 2300, 3.9, ["garden", "wifi", "parking"]),
+        ("{city} Trekker Base Hostel", "city_centre", "budget", 1000, 3.5, ["wifi", "bonfire"]),
+        ("{city} Budget Basecamp Inn", "city_centre", "budget", 1150, 3.2, ["wifi"]),
+        ("{city} Airport Acclimatize Stay", "near_airport", "budget", 1450, 3.6, ["wifi", "shuttle"]),
+    ],
+    "metro": [
+        ("{city} Grand Metropolitan", "city_centre", "premium", 6800, 4.7, ["pool", "spa", "gym", "restaurant", "wifi"]),
+        ("{city} Skyline Luxury Suites", "city_centre", "premium", 5900, 4.6, ["pool", "gym", "restaurant", "wifi"]),
+        ("{city} Central Business Hotel", "city_centre", "mid", 3200, 4.2, ["gym", "restaurant", "wifi", "breakfast"]),
+        ("{city} Downtown Boutique", "city_centre", "mid", 2900, 4.3, ["rooftop", "wifi", "breakfast"]),
+        ("{city} Heritage Quarter Inn", "city_centre", "mid", 2600, 4.1, ["heritage_building", "wifi", "restaurant"]),
+        ("{city} Airport Express Residency", "near_airport", "mid", 2400, 3.9, ["shuttle", "wifi", "restaurant"]),
+        ("{city} Metro Budget Stay", "city_centre", "budget", 1200, 3.2, ["wifi"]),
+        ("{city} Tech Park Lodge", "city_centre", "budget", 1350, 3.4, ["wifi", "parking"]),
+        ("{city} Terminal Comfort Inn", "near_airport", "budget", 1500, 3.5, ["wifi", "shuttle"]),
+    ],
+}
 
-            num_flights = rng.randint(3, 6)
-            templates = rng.sample(FLIGHT_TEMPLATES, min(num_flights, len(FLIGHT_TEMPLATES)))
+# (title_tpl, category, base_price, duration_h, slot, rating, spots)
+_ACTIVITY_POOL = [
+    ("{city} Heritage & Old Town Walk", "culture", 500, 2.5, "morning", 4.5, 35),
+    ("{city} Landmark Guided Tour", "culture", 650, 3.0, "morning", 4.6, 40),
+    ("{city} Museum & Architecture Trail", "culture", 450, 2.0, "afternoon", 4.3, 45),
+    ("{city} Evening Cultural Show", "culture", 700, 2.0, "evening", 4.4, 50),
+    ("{city} Local Artisan & Craft Workshop", "culture", 800, 2.5, "afternoon", 4.4, 20),
+    ("{city} Historical Monument Photo Walk", "culture", 350, 2.0, "morning", 4.2, 40),
+    ("{city} Local Street Food Walk", "food", 600, 2.5, "evening", 4.7, 20),
+    ("{city} Traditional Cooking Workshop", "food", 1100, 3.0, "afternoon", 4.5, 14),
+    ("{city} Spice & Bazaar Tasting Tour", "food", 450, 2.0, "morning", 4.2, 25),
+    ("{city} Regional Thali & Dessert Trail", "food", 750, 2.0, "evening", 4.6, 22),
+    ("{city} Botanical & Park Stroll", "nature", 250, 2.0, "morning", 4.2, 60),
+    ("{city} Scenic Viewpoint Sunset Excursion", "nature", 550, 2.5, "evening", 4.5, 40),
+    ("{city} Full-Day Countryside & Valley Tour", "nature", 1600, 7.0, "full_day", 4.6, 20),
+    ("{city} Guided Nature Trail", "nature", 700, 3.5, "morning", 4.4, 25),
+    ("{city} Ayurveda & Wellness Session", "wellness", 1300, 2.0, "afternoon", 4.5, 16),
+    ("{city} Sunrise Yoga & Meditation", "wellness", 400, 1.5, "morning", 4.6, 30),
+    ("{city} Mountain Trek & Ridge Hike", "adventure", 1500, 5.0, "full_day", 4.6, 18),
+    ("{city} Outdoor Zipline & Trail", "adventure", 1400, 3.0, "afternoon", 4.3, 20),
+    ("{city} Sunset Beach & Shore Walk", "beach", 200, 1.5, "evening", 4.5, 60),
+    ("{city} Coastal Snorkeling & Reef Trip", "water_sports", 2200, 3.5, "morning", 4.7, 15),
+    ("{city} Kayaking & Paddleboard Session", "water_sports", 1000, 2.0, "morning", 4.4, 18),
+]
 
-            current = start_dt
-            while current <= end_dt:
-                for seq, (dep_time, offset, price_tier, base_tags) in enumerate(templates, 1):
-                    low, high = PRICE_TIERS[price_tier]
-                    base_price = rng.randint(low, high)
-                    price = round(int(base_price * multiplier) / 100) * 100
 
-                    arrival = _calc_arrival(dep_time, offset + rng.randint(-10, 10))
-                    seats = rng.choice([40, 60, 80, 120, 150, 180])
-                    seats_left = rng.randint(0, seats) if rng.random() < 0.1 else rng.randint(5, seats)
+def _build_stays_for_city(code: str, rng: random.Random) -> list[tuple]:
+    """Return list of stay row tuples for a city (preserving legacy 8 cities)."""
+    if code in STAY_DATA:
+        rows = []
+        for seq, (name, area, category, price, rating, amenities) in enumerate(STAY_DATA[code], 1):
+            stay_id = generate_stay_id(code, seq)
+            rooms_total = rng.randint(10, 50)
+            rooms_left = rng.randint(3, rooms_total)
+            rows.append((
+                stay_id, code, name, area, category, price, rating,
+                json.dumps(amenities), rooms_total, rooms_left,
+            ))
+        return rows
 
-                    flight_id = generate_flight_id(origin, dest, current.isoformat(), seq)
-                    airline = rng.choice(AIRLINES)
-                    tags = json.dumps(base_tags)
+    info = CITY_CATALOG[code]
+    city_name = info["name"]
+    mult = info["price_multiplier"]
+    templates = _STAY_TEMPLATES_BY_TYPE.get(info["type"], _STAY_TEMPLATES_BY_TYPE["metro"])
+    rows = []
+    for seq, (name_tpl, area, category, base_price, rating, amenities) in enumerate(templates, 1):
+        stay_id = generate_stay_id(code, seq)
+        price = max(600, round(int(base_price * mult) / 50) * 50)
+        rooms_total = rng.randint(12, 45)
+        rooms_left = rng.randint(4, rooms_total)
+        rows.append((
+            stay_id, code, name_tpl.format(city=city_name), area, category,
+            price, rating, json.dumps(amenities), rooms_total, rooms_left,
+        ))
+    return rows
 
-                    cursor.execute(
-                        "INSERT OR IGNORE INTO flights VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                        (flight_id, origin, dest, current.isoformat(), dep_time, arrival,
-                         airline, price, seats, seats_left, tags)
-                    )
-                    flight_count += 1
 
-                current += timedelta(days=1)
-    return flight_count
+def _allowed_activity_categories(code: str) -> set[str]:
+    info = CITY_CATALOG[code]
+    flags = set(info["flags"])
+    allowed = {"culture", "food"}
+    if "nature" in flags or info["type"] in ("hill", "nature", "beach"):
+        allowed.add("nature")
+    if "wellness" in flags or info["type"] in ("spiritual", "hill", "heritage"):
+        allowed.add("wellness")
+    if "adventure" in flags or info["type"] in ("hill", "nature"):
+        allowed.add("adventure")
+    if "beach" in flags:
+        allowed.add("beach")
+    if "water_sports" in flags:
+        allowed.add("water_sports")
+    return allowed
+
+
+def _build_activities_for_city(code: str, rng: random.Random) -> list[tuple]:
+    """Return list of activity row tuples for a city (preserving legacy 8 cities)."""
+    if code in ACTIVITY_DATA:
+        rows = []
+        for seq, (name, category, price, duration, slot, rating, spots) in enumerate(ACTIVITY_DATA[code], 1):
+            act_id = generate_activity_id(code, seq)
+            spots_left = rng.randint(3, spots)
+            rows.append((
+                act_id, code, name, category, price, duration, slot,
+                '["mon","tue","wed","thu","fri","sat","sun"]',
+                spots, spots_left, rating,
+            ))
+        return rows
+
+    info = CITY_CATALOG[code]
+    city_name = info["name"]
+    mult = info["price_multiplier"]
+    allowed = _allowed_activity_categories(code)
+    eligible = [item for item in _ACTIVITY_POOL if item[1] in allowed]
+    selected = eligible[:11]  # 10-12 activities per city
+
+    rows = []
+    for seq, (title_tpl, category, base_price, duration, slot, rating, spots) in enumerate(selected, 1):
+        act_id = generate_activity_id(code, seq)
+        price = max(100, round(int(base_price * mult) / 50) * 50)
+        spots_left = rng.randint(4, spots)
+        rows.append((
+            act_id, code, title_tpl.format(city=city_name), category, price,
+            duration, slot, '["mon","tue","wed","thu","fri","sat","sun"]',
+            spots, spots_left, rating,
+        ))
+    return rows
+
+
+def _generate_flights_range(
+    cursor,
+    rng: random.Random,
+    start_dt: date,
+    end_dt: date,
+    pairs: list[tuple[str, str]] | None = None,
+) -> int:
+    """Insert flights for ordered city pairs from start_dt to end_dt (inclusive) using executemany."""
+    if pairs is None:
+        city_codes = list(CITIES.keys())
+        pairs = [(o, d) for o in city_codes for d in city_codes if o != d]
+
+    num_days = (end_dt - start_dt).days + 1
+    if num_days <= 0 or not pairs:
+        return 0
+
+    date_strs = [(start_dt + timedelta(days=i)).isoformat() for i in range(num_days)]
+    flight_rows: list[tuple] = []
+
+    for origin, dest in pairs:
+        multiplier = _distance_multiplier(origin, dest)
+        templates = rng.sample(FLIGHT_TEMPLATES, FLIGHTS_PER_ROUTE_PER_DAY)
+
+        for seq, (dep_time, offset, price_tier, base_tags) in enumerate(templates, 1):
+            low, high = PRICE_TIERS[price_tier]
+            tags_json = json.dumps(base_tags)
+            for d_str in date_strs:
+                base_price = rng.randint(low, high)
+                price = round(int(base_price * multiplier) / 100) * 100
+                arrival = _calc_arrival(dep_time, offset + rng.randint(-10, 10))
+                seats = rng.choice([40, 60, 80, 120, 150, 180])
+                seats_left = rng.randint(0, seats) if rng.random() < 0.1 else rng.randint(5, seats)
+                flight_id = generate_flight_id(origin, dest, d_str, seq)
+                airline = rng.choice(AIRLINES)
+                flight_rows.append((
+                    flight_id, origin, dest, d_str, dep_time, arrival,
+                    airline, price, seats, seats_left, tags_json,
+                ))
+
+    cursor.executemany(
+        "INSERT OR IGNORE INTO flights VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        flight_rows,
+    )
+    return len(flight_rows)
 
 
 def seed_database():
@@ -351,39 +509,93 @@ def seed_database():
         flight_count = _generate_flights_range(cursor, rng, start, end)
         logger.info(f"  Flights: {flight_count}")
 
-        stay_count = 0
-        for city, hotels in STAY_DATA.items():
-            for seq, (name, area, category, price, rating, amenities) in enumerate(hotels, 1):
-                stay_id = generate_stay_id(city, seq)
-                rooms_total = rng.randint(10, 50)
-                rooms_left = rng.randint(3, rooms_total)
-                cursor.execute(
-                    "INSERT INTO stays VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (stay_id, city, name, area, category, price, rating,
-                     json.dumps(amenities), rooms_total, rooms_left)
-                )
-                stay_count += 1
-        logger.info(f"  Stays: {stay_count}")
+        stay_rows = []
+        activity_rows = []
+        for code in CITIES:
+            stay_rows.extend(_build_stays_for_city(code, rng))
+            activity_rows.extend(_build_activities_for_city(code, rng))
 
-        activity_count = 0
-        for city, acts in ACTIVITY_DATA.items():
-            for seq, (name, category, price, duration, slot, rating, spots) in enumerate(acts, 1):
-                act_id = generate_activity_id(city, seq)
-                spots_left = rng.randint(3, spots)
-                cursor.execute(
-                    "INSERT INTO activities VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (act_id, city, name, category, price, duration, slot,
-                     '["mon","tue","wed","thu","fri","sat","sun"]',
-                     spots, spots_left, rating)
-                )
-                activity_count += 1
-        logger.info(f"  Activities: {activity_count}")
+        cursor.executemany(
+            "INSERT INTO stays VALUES (?,?,?,?,?,?,?,?,?,?)",
+            stay_rows,
+        )
+        cursor.executemany(
+            "INSERT INTO activities VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            activity_rows,
+        )
+        logger.info(f"  Stays: {len(stay_rows)}, Activities: {len(activity_rows)}")
 
-    logger.info(f"Seed complete: {flight_count} flights, {stay_count} stays, {activity_count} activities")
+    logger.info(f"Seed complete: {flight_count} flights, {len(stay_rows)} stays, {len(activity_rows)} activities")
+
+
+def migrate_catalog_if_needed() -> dict:
+    """Incrementally add missing cities, stays, activities, and routes to an existing DB.
+    Never modifies existing trips, bookings, ledger entries, or existing inventory counters.
+    """
+    from db import atomic
+
+    today_ist = seed_start_date()
+    target_end = seed_end_date()
+    rng = random.Random(SEED_RANDOM_SEED + 2)
+
+    added_stays = 0
+    added_activities = 0
+    added_flights = 0
+    new_cities = set()
+
+    with atomic() as cursor:
+        existing_stay_cities = {
+            r["city"] for r in cursor.execute("SELECT DISTINCT city FROM stays").fetchall()
+        }
+        existing_act_cities = {
+            r["city"] for r in cursor.execute("SELECT DISTINCT city FROM activities").fetchall()
+        }
+
+        stay_rows = []
+        for code in CITIES:
+            if code not in existing_stay_cities:
+                stay_rows.extend(_build_stays_for_city(code, rng))
+                new_cities.add(code)
+        if stay_rows:
+            cursor.executemany("INSERT OR IGNORE INTO stays VALUES (?,?,?,?,?,?,?,?,?,?)", stay_rows)
+            added_stays = len(stay_rows)
+
+        act_rows = []
+        for code in CITIES:
+            if code not in existing_act_cities:
+                act_rows.extend(_build_activities_for_city(code, rng))
+                new_cities.add(code)
+        if act_rows:
+            cursor.executemany("INSERT OR IGNORE INTO activities VALUES (?,?,?,?,?,?,?,?,?,?,?)", act_rows)
+            added_activities = len(act_rows)
+
+        existing_pairs = {
+            (r["origin"], r["destination"])
+            for r in cursor.execute(
+                "SELECT DISTINCT origin, destination FROM flights WHERE date = ?",
+                (today_ist.isoformat(),),
+            ).fetchall()
+        }
+        all_pairs = [(o, d) for o in CITIES for d in CITIES if o != d]
+        missing_pairs = [p for p in all_pairs if p not in existing_pairs]
+        if missing_pairs:
+            added_flights = _generate_flights_range(cursor, rng, today_ist, target_end, pairs=missing_pairs)
+
+    if added_stays or added_activities or added_flights:
+        logger.info(
+            f"Catalog migration added {len(new_cities)} cities: "
+            f"{added_stays} stays, {added_activities} activities, {added_flights} flights."
+        )
+    return {
+        "cities_added": len(new_cities),
+        "stays": added_stays,
+        "activities": added_activities,
+        "flights": added_flights,
+    }
 
 
 def extend_flight_window_if_needed(min_days_ahead: int = 45) -> int:
-    """Extend flight seed window up to today+120d if fewer than `min_days_ahead` days remain.
+    """Extend flight seed window up to today+90d if fewer than `min_days_ahead` days remain.
     Never touches existing trips, bookings, or existing inventory counters.
     Returns number of flights added.
     """

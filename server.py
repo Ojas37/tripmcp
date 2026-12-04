@@ -167,46 +167,49 @@ def health_check() -> dict:
 
 @mcp.tool()
 def describe_capabilities() -> dict:
-    """Describe what TripPilot can do: supported cities, date ranges, pricing policies, and tool list.
+    """Describe what TripPilot can do: workflow, destinations by type, date window, policies, and limitations.
 
     Call this if you are unsure what this server supports, or to explain policies to the user.
     No trip_id required.
     """
-    from config import seed_start_date, seed_end_date, REFUND_RATE, FLIGHT_CHANGE_FEE_PER_TRAVELLER
+    from config import CITY_CATALOG, seed_start_date, seed_end_date, REFUND_RATE, FLIGHT_CHANGE_FEE_PER_TRAVELLER
+
+    destinations_by_type: dict[str, list[dict]] = {}
+    for type_key in ("beach", "hill", "heritage", "spiritual", "nature", "metro"):
+        items = [
+            {
+                "code": info["code"],
+                "name": info["name"],
+                "description": info["description"],
+            }
+            for info in CITY_CATALOG.values()
+            if info["type"] == type_key
+        ]
+        if items:
+            destinations_by_type[type_key] = items
+
     return success_response(
         "TripPilot travel booking server capabilities.",
         data={
-            "description": "TripPilot lets you plan and book complete trips through MCP with no UI required.",
+            "workflow": "create_trip -> search_flights / search_stays / search_activities -> compare_options (optional) -> book_item -> get_trip_summary",
+            "destinations_by_type": destinations_by_type,
             "supported_cities": {code: name for code, name in CITIES.items()},
             "date_range": {
                 "from": seed_start_date().isoformat(),
                 "to": seed_end_date().isoformat(),
+                "window_days": 90,
             },
-            "cancellation_policies": {
-                "flight": f"{int(REFUND_RATE['flight']*100)}% refund on cancellation",
-                "stay": f"{int(REFUND_RATE['stay']*100)}% refund on cancellation",
-                "activity": f"{int(REFUND_RATE['activity']*100)}% refund — full refund",
+            "policies": {
+                "cancellation_refunds": f"Flight {int(REFUND_RATE['flight']*100)}%, Stay {int(REFUND_RATE['stay']*100)}%, Activity {int(REFUND_RATE['activity']*100)}%",
+                "change_fees": f"Flight ₹{FLIGHT_CHANGE_FEE_PER_TRAVELLER}/traveller + fare diff; Stay/Activity ₹0",
+                "room_rule": "1 room per 2 guests (ceil).",
+                "budget_rule": "Integer rupees only. Budget total = spent + remaining.",
             },
-            "change_policies": {
-                "flight": f"₹{FLIGHT_CHANGE_FEE_PER_TRAVELLER}/traveller change fee plus any fare difference",
-                "stay": "No change fee — only price difference. Availability rechecked.",
-                "activity": "No change fee.",
-            },
-            "room_rule": "One room per two guests (ceil). E.g. 3 guests = 2 rooms.",
-            "budget_rule": "All amounts are integer rupees. Budget total = spent + remaining always.",
             "limitations": {
-                "route_scope": "Single-destination round-trip (or same-day one-way) per trip_id; multi-city legs require separate trips.",
-                "timing_policy": "Cancellation refunds and flight change fees are flat regardless of days before departure.",
-                "cost_split": "split_costs supports equal splitting only and assumes the first traveller paid.",
-                "confirmations": "get_confirmation_text returns plain text only; no real emails or payments are sent.",
-            },
-            "tools": {
-                "P0_core": ["create_trip", "update_trip", "search_flights", "search_stays", "search_activities",
-                            "compare_options", "book_item", "change_booking", "cancel_booking",
-                            "get_booking", "get_trip_summary", "get_itinerary", "get_budget_status",
-                            "describe_capabilities", "reset_trip", "health_check"],
-                "P1_stretch": ["add_traveller", "split_costs"],
-                "P2_optional": ["get_confirmation_text"],
+                "scope": "24 Indian cities only (no international); simulated inventory over a 90-day IST window.",
+                "route_scope": "Single origin/destination round-trip (or same-day one-way) per trip_id.",
+                "cost_split": "split_costs supports equal splitting only (first traveller assumed payer).",
+                "confirmations": "get_confirmation_text returns plain text only; no real emails or payments.",
             },
         },
         next_hint="Call create_trip to start planning a trip.",
@@ -243,8 +246,10 @@ def create_trip(
         data = svc_create_trip(origin, destination, start_date, end_date, b_int, t_int, likes_list, dislikes_list)
         trip_id = data["trip_id"]
         bud = get_budget(trip_id)
+        notes = data.pop("match_notes", [])
+        note_prefix = (" ".join(notes) + " ") if notes else ""
         return success_response(
-            f"Trip {trip_id} created from {data['origin']} to {data['destination']}, "
+            f"{note_prefix}Trip {trip_id} created from {data['origin']} to {data['destination']}, "
             f"{start_date} to {end_date}, budget {format_inr(b_int)} for {t_int} traveller(s).",
             data=data,
             budget=bud,
@@ -315,7 +320,9 @@ def search_flights(
     """
     def _run():
         mr = max(1, min(10, _parse_int(max_results, "max_results")))
-        flights = svc_search_flights(trip_id, origin, destination, date, sort_by, mr)
+        match_notes: list[str] = []
+        flights = svc_search_flights(trip_id, origin, destination, date, sort_by, mr, notes_out=match_notes)
+        note_prefix = (" ".join(match_notes) + " ") if match_notes else ""
         trip = get_trip(trip_id)
         bud = get_budget(trip_id)
         warnings = unsupported_preference_warnings(trip["preferences"])
@@ -327,14 +334,14 @@ def search_flights(
             )
         if not flights:
             return success_response(
-                f"No available flights found from {origin} to {destination} on {date}.",
+                f"{note_prefix}No available flights found from {origin} to {destination} on {date}.",
                 data={"flights": [], "count": 0},
                 budget=bud,
                 warnings=warnings,
                 next_hint=f"Try a different date or check describe_capabilities for supported cities and date range.",
             )
         return success_response(
-            f"Found {len(flights)} flight(s) from {origin} to {destination} on {date}. "
+            f"{note_prefix}Found {len(flights)} flight(s) from {origin} to {destination} on {date}. "
             f"Sorted by {sort_by}. Best option: {flights[0]['id']} (score {flights[0]['score']}).",
             data={"flights": flights, "count": len(flights)},
             budget=bud,
@@ -367,7 +374,9 @@ def search_stays(
     """
     def _run():
         mr = max(1, min(10, _parse_int(max_results, "max_results")))
-        stays = svc_search_stays(trip_id, city, check_in, check_out, category, sort_by, mr)
+        match_notes: list[str] = []
+        stays = svc_search_stays(trip_id, city, check_in, check_out, category, sort_by, mr, notes_out=match_notes)
+        note_prefix = (" ".join(match_notes) + " ") if match_notes else ""
         trip = get_trip(trip_id)
         bud = get_budget(trip_id)
         warnings = unsupported_preference_warnings(trip["preferences"])
@@ -379,14 +388,14 @@ def search_stays(
             )
         if not stays:
             return success_response(
-                f"No available stays found in {city} for {check_in} to {check_out}.",
+                f"{note_prefix}No available stays found in {city} for {check_in} to {check_out}.",
                 data={"stays": [], "count": 0},
                 budget=bud,
                 warnings=warnings,
                 next_hint="Try different dates or a different category filter.",
             )
         return success_response(
-            f"Found {len(stays)} stay(s) in {city} ({check_in} to {check_out}). "
+            f"{note_prefix}Found {len(stays)} stay(s) in {city} ({check_in} to {check_out}). "
             f"Best option: {stays[0]['name']} at {format_inr(stays[0]['total_price'])} total.",
             data={"stays": stays, "count": len(stays)},
             budget=bud,
@@ -417,7 +426,9 @@ def search_activities(
     """
     def _run():
         mr = max(1, min(15, _parse_int(max_results, "max_results")))
-        activities = svc_search_activities(trip_id, city, date, category, sort_by, mr)
+        match_notes: list[str] = []
+        activities = svc_search_activities(trip_id, city, date, category, sort_by, mr, notes_out=match_notes)
+        note_prefix = (" ".join(match_notes) + " ") if match_notes else ""
         trip = get_trip(trip_id)
         bud = get_budget(trip_id)
         warnings = unsupported_preference_warnings(trip["preferences"])
@@ -429,14 +440,14 @@ def search_activities(
             )
         if not activities:
             return success_response(
-                f"No activities found in {city}" + (f" in category '{category}'" if category else "") + ".",
+                f"{note_prefix}No activities found in {city}" + (f" in category '{category}'" if category else "") + ".",
                 data={"activities": [], "count": 0},
                 budget=bud,
                 warnings=warnings,
                 next_hint="Try a different category or city.",
             )
         return success_response(
-            f"Found {len(activities)} activit{'y' if len(activities)==1 else 'ies'} in {city}.",
+            f"{note_prefix}Found {len(activities)} activit{'y' if len(activities)==1 else 'ies'} in {city}.",
             data={"activities": activities, "count": len(activities)},
             budget=bud,
             warnings=warnings,
@@ -979,8 +990,8 @@ def get_confirmation_text(
 # ── Startup ──────────────────────────────────────────────────────────
 
 def startup():
-    """Initialize DB, seed data if empty (or reset if AUTO_RESET_ON_BOOT=true), and extend flight window."""
-    from seed import extend_flight_window_if_needed
+    """Initialize DB, seed data if empty (or reset if AUTO_RESET_ON_BOOT=true), migrate catalog, and extend flight window."""
+    from seed import extend_flight_window_if_needed, migrate_catalog_if_needed
 
     init_db()
     auto_reset = os.getenv("AUTO_RESET_ON_BOOT", "false").strip().lower() in ("1", "true", "yes")
@@ -991,6 +1002,7 @@ def startup():
         logger.info("Database empty — seeding data...")
         seed_database()
     else:
+        migrate_catalog_if_needed()
         extend_flight_window_if_needed(min_days_ahead=45)
     logger.info("TripPilot server ready.")
 
