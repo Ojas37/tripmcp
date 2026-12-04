@@ -45,17 +45,17 @@ Server starts on `http://0.0.0.0:8000` (MCP at `http://localhost:8000/mcp`, heal
 | `health_check` | Server status, DB health, supported cities, uptime |
 | `describe_capabilities` | Supported cities, 120-day IST date window, pricing/refund/change policies |
 | `create_trip` | Create a trip (`origin`, `destination`, dates, `budget`, `traveller_count`, `likes`, `dislikes`) |
-| `update_trip` | Update budget, dates, or preferences (warns on over-budget or out-of-date bookings) |
-| `search_flights` | Ranked flights with 0–100 score, tags, plain-English `reason`, and `group_fit` |
-| `search_stays` | Ranked stays with room rule (`ceil(travellers/2)`), score, `reason`, and `group_fit` |
-| `search_activities` | Ranked activities by city/category/date with score, `reason`, and `group_fit` |
+| `update_trip` | Update budget, dates, preferences, or `traveller_count` (atomically reprices active bookings with no change fee) |
+| `search_flights` | Ranked flights with 0–100 score, tags, plain-English `reason`, `group_fit`, and off-route/preference warnings |
+| `search_stays` | Ranked stays with room rule (`ceil(travellers/2)`), score, `reason`, `group_fit`, and off-route/preference warnings |
+| `search_activities` | Ranked activities by city/category/date with score, `reason`, `group_fit`, and off-route/preference warnings |
 | `compare_options` | Side-by-side comparison of 2–4 same-type items |
 | `book_item` | Book flight/stay/activity with route/city/date/inventory/budget guards |
 | `change_booking` | Atomic swap or date move (auto-resolves same-airline flight on `new_date`) |
 | `cancel_booking` | Policy-based refund + inventory release (idempotent `ALREADY_CANCELLED`) |
 | `shift_trip` | Atomically move trip dates and all active bookings by `N` days (full rollback on failure) |
 | `get_booking` | Inspect one booking and its ledger entries |
-| `get_trip_summary` | Full trip details, active/cancelled bookings, itinerary, and budget reconciliation |
+| `get_trip_summary` | Trip details, full active bookings, compact cancelled/replaced summaries, last 15 ledger lines + totals, itinerary, and reconciliation |
 | `get_itinerary` | Day-by-day schedule with conflict warnings |
 | `get_budget_status` | Fast budget + reconciliation check |
 | `reset_trip` | Reset a single `trip_id` (isolated from other sessions) |
@@ -87,10 +87,22 @@ Server starts on `http://0.0.0.0:8000` (MCP at `http://localhost:8000/mcp`, heal
 - **Integer Rupees Only:** No floating-point money values anywhere.
 - **Append-Only Ledger:** Every `charge`, `refund`, and `fee` is appended to `ledger_entries`.
 - **Reconciliation on Every Response:** `total = spent + remaining`, cross-checked against `active bookings + unrefunded cancelled/replaced fees + change fees` (`balanced: true`).
-- **Cancellation Refunds:** Flights `80%` · Stays `90%` · Activities `100%`.
-- **Change Fees:** Flights `₹500/traveller` + fare difference · Stays `₹0` (price diff only) · Activities `₹0`.
+- **Cancellation Refunds:** Flights `80%` · Stays `90%` · Activities `100%` (flat policy, independent of days before departure).
+- **Change Fees:** Flights `₹500/traveller` + fare difference · Stays `₹0` (price diff only) · Activities `₹0` · Updating `traveller_count` via `update_trip` has `₹0` change fee (refunds old price + charges new price atomically).
 - **Room Rule:** 1 room per 2 guests (`ceil(traveller_count / 2)`).
 - **Supported Cities:** Mumbai (`BOM`), Delhi (`DEL`), Bengaluru (`BLR`), Goa (`GOI`), Jaipur (`JAI`), Kochi (`COK`), Udaipur (`UDR`), Manali (`MNL`), plus aliases (`Bombay`, `Bangalore`, `Panaji`, `Panjim`, `North Goa`, `South Goa`, `Cochin`, `Ernakulam`, `New Delhi`).
+- **Preference Vocabulary:** `beaches`, `beachfront`, `pool`, `spa`, `wifi`, `near_airport`, `city_centre`, `culture`, `nature`, `water_sports`, `adventure`, `food`, `wellness`, `budget`, `premium`, `early_flights`, `red_eye`. Unrecognized keywords trigger a `warnings` note in search responses rather than being silently dropped.
+
+---
+
+## Known Limitations
+
+- **Open Access by Design:** Zero authentication on `/mcp`; any caller can access or reset demo state (`reset_demo_data` is kept intentionally for hackathon/demo resets).
+- **Simulated Inventory & Window:** Deterministic seeded data for 8 Indian cities over a rolling 120-day IST window (not live airline/hotel feeds).
+- **Trip Scope:** Single origin/destination round trips (or same-day one-way trips with `start_date == end_date`) per `trip_id`; multi-city legs require separate trips.
+- **Flat Policies & Equal Split:** Refund/change policies are timing-independent; `split_costs` supports equal splitting only with the first traveller assumed as payer.
+- **Text-Only Confirmations:** `get_confirmation_text` returns plain text only (no real emails or payments).
+- **Single Worker + SQLite:** Must run with `workers=1` because `db.py` uses thread-local SQLite connections and a process-local `_write_lock`.
 
 ---
 
@@ -118,6 +130,8 @@ python scripts/finale_stress2.py --url https://<your-domain>/mcp --parallel 5 --
 The repository includes [Dockerfile](Dockerfile) and [render.yaml](render.yaml) configured for **1 worker process** (required because `db.py` uses thread-local SQLite connections and a process-local write lock) with a persistent disk at `/data`.
 
 ### Deploy on Render (Blueprint or Docker Web Service)
+> **Important:** Free hosting tiers can sleep after inactivity (causing 30–50s cold starts) and use ephemeral storage that wipes SQLite data on restarts/redeploys. For the live finale deployment, use an **always-on plan** (e.g., Render Starter) with a **Persistent Disk mounted at `/data`**.
+
 1. Push `Ojas37/tripmcp` to GitHub.
 2. In Render, click **New → Blueprint** (or **New → Web Service → Docker**) and select `Ojas37/tripmcp`.
 3. Confirm the persistent disk is mounted at `/data` (`1 GB` is plenty).

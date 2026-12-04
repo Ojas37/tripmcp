@@ -148,9 +148,12 @@ Generated deterministically with `SEED_RANDOM_SEED = 42` for **8 Indian cities**
 - **Budget Guard (`budget_guard`):** Rejects any booking or net-positive change that exceeds `remaining` with `OVER_BUDGET` and the exact shortfall, unless `allow_over_budget=True` is explicitly passed.
 
 ### Pricing, Room & Policy Rules (`config.py`, `services/booking.py`)
-- **Flights:** `price_per_person × traveller_count`. Cancel refund: **80%**. Change fee: **₹500 per traveller** + fare difference.
+- **Flights:** `price_per_person × traveller_count`. Cancel refund: **80%** (flat, timing-independent). Change fee: **₹500 per traveller** + fare difference.
 - **Stays:** `price_per_night × nights × rooms`, where `rooms = ceil(traveller_count / 2)` (1 room per 2 guests). Cancel refund: **90%**. Date/stay change fee: **₹0** (price difference only).
 - **Activities:** `price_per_person × traveller_count`. Cancel refund: **100%** (full refund). Change fee: **₹0**.
+- **Traveller Count Updates (`update_trip`):** Atomically reprices all active bookings in one `BEGIN IMMEDIATE` transaction (refunds old price + charges new price with **₹0 change fee**), checks inventory and budget guard, and rolls back everything if any item fails.
+- **Same-Day / One-Way Trips:** `create_trip` allows `start_date == end_date` for same-day one-way trips (stays still require `check_out > check_in`).
+- **Preference Vocabulary:** `beaches`, `beachfront`, `pool`, `spa`, `wifi`, `near_airport`, `city_centre`, `culture`, `nature`, `water_sports`, `adventure`, `food`, `wellness`, `budget`, `premium`, `early_flights`, `red_eye`. Unsupported preference keywords emit `warnings` in search responses.
 - **Atomic Operations:** `book_item`, `change_booking`, and `cancel_booking` execute inventory updates (`WHERE seats_left/rooms_left/spots_left >= ?`), booking status updates, and ledger inserts inside a single `BEGIN IMMEDIATE` transaction.
 - **Idempotent Cancellation:** Calling `cancel_booking` on an already `cancelled` or `replaced` booking returns `ALREADY_CANCELLED` with zero ledger or inventory side effects.
 
@@ -199,29 +202,38 @@ Every tool returns:
 ```
 All exceptions are caught by `_wrap()` and converted to structured error envelopes (`NOT_FOUND`, `SOLD_OUT`, `OVER_BUDGET`, `ALREADY_CANCELLED`, `ALREADY_ACTIVE`, `INVALID_DATE`, `UNSUPPORTED_ROUTE`, `VALIDATION_ERROR`, `INTERNAL_ERROR`) — never raw stack traces.
 
-### Registered MCP Tools (19 Total)
+### Registered MCP Tools (22 Total)
 
 | Priority | Tool Name | Mutates State | Purpose |
 |----------|-----------|---------------|---------|
 | P0 | `health_check` | No | Server, DB, flight count, and uptime check |
-| P0 | `describe_capabilities` | No | Supported cities, date range, policies, and tool overview |
-| P0 | `create_trip` | Yes | Create trip + return `trip_id` and suggested budget split |
-| P0 | `update_trip` | Yes | Update budget, dates, or likes/dislikes |
-| P0 | `search_flights` | No | Ranked flight search with scores, tags, and reasons |
-| P0 | `search_stays` | No | Ranked hotel search with room calculation and reasons |
-| P0 | `search_activities` | No | Ranked activity search by city/category/date |
+| P0 | `describe_capabilities` | No | Supported cities, 120-day IST date range, policies, limitations, and tool overview |
+| P0 | `create_trip` | Yes | Create trip + return `trip_id` and suggested budget split (supports `start_date == end_date`) |
+| P0 | `update_trip` | Yes | Update budget, dates, preferences, or `traveller_count` (atomically reprices active bookings, no change fee) |
+| P0 | `search_flights` | No | Ranked flight search with scores, tags, reasons, `group_fit`, and preference/off-route warnings |
+| P0 | `search_stays` | No | Ranked hotel search with room calculation, reasons, `group_fit`, and preference/off-route warnings |
+| P0 | `search_activities` | No | Ranked activity search by city/category/date with `group_fit` and preference/off-route warnings |
 | P0 | `compare_options` | No | Side-by-side comparison of 2–4 same-type items |
 | P0 | `book_item` | Yes | Book flight, stay, or activity with inventory + budget guard |
 | P0 | `change_booking` | Yes | Atomic swap or date move (refund old + charge new + fee) |
 | P0 | `cancel_booking` | Yes | Policy-based refund + inventory release (idempotent) |
+| P0 | `shift_trip` | Yes | Atomically move trip dates and all active bookings by `N` days (full rollback on failure) |
 | P0 | `get_booking` | No | Inspect a single booking and its ledger entries |
 | P0 | `get_budget_status` | No | Fast budget + reconciliation check |
-| P0 | `get_trip_summary` | No | Full trip details, active/cancelled bookings, itinerary, reconciliation |
+| P0 | `get_trip_summary` | No | Full active bookings, compact cancelled/replaced summaries, last 15 ledger entries + totals, itinerary, reconciliation |
 | P0 | `get_itinerary` | No | Day-by-day schedule with conflict warnings |
 | P0 | `reset_trip` | Yes | Reset a single `trip_id` (isolated from other sessions) |
-| P1 | `add_traveller` | Yes | Register a named traveller with individual preferences |
+| Demo | `reset_demo_data` | Yes | Wipes all trips and restores initial seed state (testing/demo only) |
+| P1 | `add_traveller` | Yes | Register a named traveller with individual preferences (warns if count > `trip.traveller_count`) |
+| P1 | `set_traveller_preferences` | Yes | Update an individual traveller's likes/dislikes |
 | P1 | `split_costs` | No | Equal cost split with remainder-to-payer rounding and transfers |
 | P2 | `get_confirmation_text` | No | Formatted plain-text booking confirmation (sends no email) |
+
+### Known Limitations
+- **Open Access by Design:** No authentication on `/mcp`.
+- **Simulated Data:** 8 Indian cities, rolling 120-day IST window, flat timing-independent policies, 1 room per 2 guests.
+- **Trip & Split Scope:** Single origin/destination round trips (or same-day one-way) per `trip_id`; equal-only `split_costs` with first traveller as payer; text-only confirmations.
+- **Runtime:** Single Uvicorn worker (`workers=1`) with SQLite; free hosting tiers can sleep or lose ephemeral data—use an always-on plan with a persistent disk at `/data` for the finale.
 
 ---
 
