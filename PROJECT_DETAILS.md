@@ -228,11 +228,12 @@ All exceptions are caught by `_wrap()` and converted to structured error envelop
 | P1 | `set_traveller_preferences` | Yes | Update an individual traveller's likes/dislikes |
 | P1 | `split_costs` | No | Equal cost split with remainder-to-payer rounding and transfers |
 | P2 | `get_confirmation_text` | No | Formatted plain-text booking confirmation (sends no email) |
+| Optional | `send_confirmation_email` | Logs hash/mask | Optional HTTPS confirmation email (`Resend`), rate-limited and privacy-preserving; falls back to confirmation text when disabled or on failure |
 
 ### Known Limitations
 - **Open Access by Design:** No authentication on `/mcp`.
 - **Simulated Data:** 24 Indian cities grouped by type (`beach`, `hill`, `heritage`, `spiritual`, `nature`, `metro`), rolling 90-day IST window, flat timing-independent policies, 1 room per 2 guests.
-- **Trip & Split Scope:** Single origin/destination round trips (or same-day one-way) per `trip_id`; equal-only `split_costs` with first traveller as payer; text-only confirmations.
+- **Confirmations & Optional Email:** `get_confirmation_text` returns plain text only. `send_confirmation_email` is disabled by default (`EMAIL_ENABLED=false`) and falls back to text. When enabled (`EMAIL_PROVIDER=resend`, `EMAIL_API_KEY`, `EMAIL_FROM`, `EMAIL_TIMEOUT_SECONDS=4`), it uses a fixed HTML-escaped template, enforces rate limits (`5`/trip, `3`/recipient/24h, `60`/hour globally, `10`-min duplicate window), and stores only a SHA-256 hash + masked address in `email_log` (no raw addresses). **Note to check:** providers like Resend may restrict recipients until a sender domain is verified.
 - **Runtime:** Single Uvicorn worker (`workers=1`) with SQLite; free hosting tiers can sleep or lose ephemeral data—use an always-on plan with a persistent disk at `/data` for the finale.
 
 ---

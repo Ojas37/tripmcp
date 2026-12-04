@@ -400,6 +400,35 @@ class ErrorCode:
     CONFLICT = "CONFLICT"
     VALIDATION_ERROR = "VALIDATION_ERROR"
     INTERNAL_ERROR = "INTERNAL_ERROR"
+    RATE_LIMITED = "RATE_LIMITED"
+    EMAIL_FAILED = "EMAIL_FAILED"
+
+
+# ── Optional Email Confirmation Config ──────────────────────────────
+def get_email_config() -> dict:
+    """Read email settings dynamically from environment variables."""
+    def _int_env(name: str, default: int) -> int:
+        try:
+            return max(1, int(os.getenv(name, str(default))))
+        except ValueError:
+            return default
+
+    try:
+        timeout = max(0.5, float(os.getenv("EMAIL_TIMEOUT_SECONDS", "4")))
+    except ValueError:
+        timeout = 4.0
+
+    return {
+        "enabled": os.getenv("EMAIL_ENABLED", "false").strip().lower() in ("1", "true", "yes"),
+        "provider": os.getenv("EMAIL_PROVIDER", "resend").strip().lower() or "resend",
+        "api_key": os.getenv("EMAIL_API_KEY", "").strip(),
+        "from_addr": os.getenv("EMAIL_FROM", "").strip(),
+        "timeout_seconds": timeout,
+        "max_per_trip": _int_env("EMAIL_MAX_PER_TRIP", 5),
+        "max_per_recipient_24h": _int_env("EMAIL_MAX_PER_RECIPIENT_24H", 3),
+        "max_global_per_hour": _int_env("EMAIL_MAX_GLOBAL_PER_HOUR", 60),
+        "duplicate_window_seconds": _int_env("EMAIL_DUPLICATE_WINDOW_SECONDS", 600),
+    }
 
 # ── Activity Slots ──────────────────────────────────────────────────
 ACTIVITY_SLOTS = ["morning", "afternoon", "evening", "full_day"]
