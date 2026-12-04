@@ -36,7 +36,7 @@ Server starts on `http://0.0.0.0:8000` (MCP at `http://localhost:8000/mcp`, heal
 
 ---
 
-## MCP Tools (22 Total)
+## MCP Tools (23 Total)
 
 ### P0 Core (17 tools)
 
@@ -74,11 +74,12 @@ Server starts on `http://0.0.0.0:8000` (MCP at `http://localhost:8000/mcp`, heal
 | `set_traveller_preferences` | Update an individual traveller's likes/dislikes (`group_fit` updates in searches) |
 | `split_costs` | Split net trip spending evenly across registered travellers with minimal transfers |
 
-### P2 Optional (1 tool)
+### P2 / Optional (2 tools)
 
 | Tool | Purpose |
 |---|---|
 | `get_confirmation_text` | Plain-text booking confirmation (sends no email) |
+| `send_confirmation_email` | Optional fixed-template confirmation email via HTTPS API (`Resend`); falls back to confirmation text when disabled or on failure |
 
 ---
 
@@ -108,7 +109,8 @@ Server starts on `http://0.0.0.0:8000` (MCP at `http://localhost:8000/mcp`, heal
 - **Simulated Inventory & Window:** Deterministic seeded data (`seed=42`) for 24 Indian cities over a rolling 90-day IST window (with 45-day auto-extension, incremental catalog migration on boot, and `executemany` bulk seeding — not live airline/hotel feeds).
 - **Trip Scope:** Single origin/destination round trips (or same-day one-way trips with `start_date == end_date`) per `trip_id`; multi-city legs require separate trips.
 - **Flat Policies & Equal Split:** Refund/change policies are timing-independent; `split_costs` supports equal splitting only with the first traveller assumed as payer.
-- **Text-Only Confirmations:** `get_confirmation_text` returns plain text only (no real emails or payments).
+- **Text-Only Confirmations by Default:** `get_confirmation_text` returns plain text only. `send_confirmation_email` is optional (disabled by default via `EMAIL_ENABLED=false`) and returns the confirmation text as fallback.
+- **Email Safety, Limits & Privacy:** When enabled (`EMAIL_PROVIDER=resend`, `EMAIL_API_KEY`, `EMAIL_FROM`, `EMAIL_TIMEOUT_SECONDS=4`), `send_confirmation_email` uses a fixed HTML-escaped template, validates single addresses (max 254 chars, no header-injection characters), enforces rate limits (`EMAIL_MAX_PER_TRIP=5`, `EMAIL_MAX_PER_RECIPIENT_24H=3`, `EMAIL_MAX_GLOBAL_PER_HOUR=60`, `EMAIL_DUPLICATE_WINDOW_SECONDS=600`), and logs only a SHA-256 hash + masked address (`j***@gmail.com`) without storing raw emails. **Note to check:** email providers such as Resend may restrict recipients (e.g., to your own account email) until a custom sender domain is verified—check your provider's current rules before enabling in production.
 - **Single Worker + SQLite:** Must run with `workers=1` because `db.py` uses thread-local SQLite connections and a process-local `_write_lock`.
 
 ---

@@ -22,6 +22,7 @@ from services.ledger import get_budget
 from services.trip import TripError, create_trip as svc_create_trip, get_trip, update_trip as svc_update_trip, reset_trip as svc_reset_trip, reset_demo_data as svc_reset_demo_data
 from services.search import SearchError, search_flights as svc_search_flights, search_stays as svc_search_stays, search_activities as svc_search_activities, compare_options as svc_compare_options, unsupported_preference_warnings
 from services.booking import BookingError, book_item as svc_book_item, cancel_booking as svc_cancel_booking, change_booking as svc_change_booking, get_booking as svc_get_booking, get_all_bookings, shift_trip as svc_shift_trip
+from services.email import EmailError, send_confirmation_email as svc_send_confirmation_email
 from services.itinerary import build_itinerary
 from services.split import split_costs as svc_split_costs, add_traveller as svc_add_traveller, set_traveller_preferences as svc_set_traveller_preferences
 
@@ -119,7 +120,7 @@ def _wrap(func, trip_id: Optional[str] = None):
         result = func()
         budget = get_budget(trip_id) if trip_id else None
         return result if isinstance(result, dict) and "ok" in result else result
-    except (TripError, SearchError, BookingError) as e:
+    except (TripError, SearchError, BookingError, EmailError) as e:
         budget = get_budget(trip_id) if trip_id else None
         return error_response(e.error_code, e.message, budget=budget, next_hint=getattr(e, "next_hint", ""))
     except Exception as e:
@@ -209,7 +210,7 @@ def describe_capabilities() -> dict:
                 "scope": "24 Indian cities only (no international); simulated inventory over a 90-day IST window.",
                 "route_scope": "Single origin/destination round-trip (or same-day one-way) per trip_id.",
                 "cost_split": "split_costs supports equal splitting only (first traveller assumed payer).",
-                "confirmations": "get_confirmation_text returns plain text only; no real emails or payments.",
+                "confirmations": "get_confirmation_text returns plain text; send_confirmation_email is optional and works only when enabled (otherwise returns text confirmation).",
             },
         },
         next_hint="Call create_trip to start planning a trip.",
@@ -983,6 +984,44 @@ def get_confirmation_text(
             data={"booking_id": booking_id, "confirmation_text": confirmation_text},
             budget=bud,
             next_hint="Read the confirmation text to the user.",
+        )
+    return _wrap(_run, trip_id)
+
+
+# ── Optional Tool: send_confirmation_email ───────────────────────────
+
+@mcp.tool()
+def send_confirmation_email(
+    trip_id: Annotated[str, Field(description="Your trip ID")],
+    to_email: Annotated[str, Field(description="Recipient email address explicitly provided by the user")],
+    booking_id: Annotated[Optional[str], Field(description="Optional booking ID; if omitted, sends whole-trip confirmation")] = None,
+) -> dict:
+    """Send a fixed-format confirmation email for one booking or the whole trip.
+
+    Use ONLY when the user explicitly asks for an emailed confirmation and has given an email address.
+    Ask for the email address if missing; NEVER invent or guess an address.
+    Sends a fixed-format confirmation only (no free-text caller content).
+    Falls back to returning the plain-text confirmation if email is disabled or fails.
+    """
+    def _run():
+        res = svc_send_confirmation_email(trip_id, to_email, booking_id)
+        bud = get_budget(trip_id)
+        if not res["ok"]:
+            from models import ResponseEnvelope
+            return ResponseEnvelope(
+                ok=False,
+                message=res["message"],
+                data=res.get("data"),
+                budget=bud,
+                warnings=[],
+                next_hint=res.get("next_hint", "Use get_confirmation_text to view the confirmation in chat."),
+                error_code=res.get("error_code", ErrorCode.EMAIL_FAILED),
+            ).model_dump()
+        return success_response(
+            res["message"],
+            data=res["data"],
+            budget=bud,
+            next_hint="Confirm to the user using the masked email address, or share the confirmation text.",
         )
     return _wrap(_run, trip_id)
 
