@@ -231,7 +231,7 @@ All exceptions are caught by `_wrap()` and converted to structured error envelop
 
 ### Known Limitations
 - **Open Access by Design:** No authentication on `/mcp`.
-- **Simulated Data:** 8 Indian cities, rolling 120-day IST window, flat timing-independent policies, 1 room per 2 guests.
+- **Simulated Data:** 24 Indian cities grouped by type (`beach`, `hill`, `heritage`, `spiritual`, `nature`, `metro`), rolling 90-day IST window, flat timing-independent policies, 1 room per 2 guests.
 - **Trip & Split Scope:** Single origin/destination round trips (or same-day one-way) per `trip_id`; equal-only `split_costs` with first traveller as payer; text-only confirmations.
 - **Runtime:** Single Uvicorn worker (`workers=1`) with SQLite; free hosting tiers can sleep or lose ephemeral data—use an always-on plan with a persistent disk at `/data` for the finale.
 

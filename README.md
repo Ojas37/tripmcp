@@ -43,7 +43,7 @@ Server starts on `http://0.0.0.0:8000` (MCP at `http://localhost:8000/mcp`, heal
 | Tool | Purpose |
 |---|---|
 | `health_check` | Server status, DB health, supported cities, uptime |
-| `describe_capabilities` | Supported cities, 120-day IST date window, pricing/refund/change policies |
+| `describe_capabilities` | Workflow, 24 destinations grouped by type, 90-day IST date window, policies, and limitations |
 | `create_trip` | Create a trip (`origin`, `destination`, dates, `budget`, `traveller_count`, `likes`, `dislikes`) |
 | `update_trip` | Update budget, dates, preferences, or `traveller_count` (atomically reprices active bookings with no change fee) |
 | `search_flights` | Ranked flights with 0–100 score, tags, plain-English `reason`, `group_fit`, and off-route/preference warnings |
@@ -90,7 +90,14 @@ Server starts on `http://0.0.0.0:8000` (MCP at `http://localhost:8000/mcp`, heal
 - **Cancellation Refunds:** Flights `80%` · Stays `90%` · Activities `100%` (flat policy, independent of days before departure).
 - **Change Fees:** Flights `₹500/traveller` + fare difference · Stays `₹0` (price diff only) · Activities `₹0` · Updating `traveller_count` via `update_trip` has `₹0` change fee (refunds old price + charges new price atomically).
 - **Room Rule:** 1 room per 2 guests (`ceil(traveller_count / 2)`).
-- **Supported Cities:** Mumbai (`BOM`), Delhi (`DEL`), Bengaluru (`BLR`), Goa (`GOI`), Jaipur (`JAI`), Kochi (`COK`), Udaipur (`UDR`), Manali (`MNL`), plus aliases (`Bombay`, `Bangalore`, `Panaji`, `Panjim`, `North Goa`, `South Goa`, `Cochin`, `Ernakulam`, `New Delhi`).
+- **Supported Cities (24 Indian Cities):**
+  - *Beach:* Goa (`GOI`), Kochi (`COK`), Port Blair (`IXZ`)
+  - *Hill:* Manali (`MNL`), Shimla (`SML`), Darjeeling (`DJL`), Munnar (`MNR`), Ooty (`OTY`)
+  - *Heritage:* Jaipur (`JAI`), Udaipur (`UDR`), Agra (`AGR`), Mysuru (`MYQ`), Ahmedabad (`AMD`)
+  - *Spiritual:* Varanasi (`VNS`), Rishikesh (`RSH`), Amritsar (`ATQ`)
+  - *Nature:* Leh (`LEH`)
+  - *Metro:* Mumbai (`BOM`), Delhi (`DEL`), Bengaluru (`BLR`), Hyderabad (`HYD`), Chennai (`MAA`), Kolkata (`CCU`), Pune (`PNQ`)
+  - Supports aliases (`Bombay`, `Panjim`, `Bangalore`, `Calcutta`, `Madras`, `Mysore`, `Banaras`, etc.), `difflib` fuzzy matching (`Banglore` → Bengaluru), and helpful `UNSUPPORTED_ROUTE` suggestions for regions (`Kerala`, `Himachal`, `Ladakh`, `Andaman`) or foreign cities (`Bali`, `Paris`).
 - **Preference Vocabulary:** `beaches`, `beachfront`, `pool`, `spa`, `wifi`, `near_airport`, `city_centre`, `culture`, `nature`, `water_sports`, `adventure`, `food`, `wellness`, `budget`, `premium`, `early_flights`, `red_eye`. Unrecognized keywords trigger a `warnings` note in search responses rather than being silently dropped.
 
 ---
@@ -98,7 +105,7 @@ Server starts on `http://0.0.0.0:8000` (MCP at `http://localhost:8000/mcp`, heal
 ## Known Limitations
 
 - **Open Access by Design:** Zero authentication on `/mcp`; any caller can access or reset demo state (`reset_demo_data` is kept intentionally for hackathon/demo resets).
-- **Simulated Inventory & Window:** Deterministic seeded data for 8 Indian cities over a rolling 120-day IST window (not live airline/hotel feeds).
+- **Simulated Inventory & Window:** Deterministic seeded data (`seed=42`) for 24 Indian cities over a rolling 90-day IST window (with 45-day auto-extension, incremental catalog migration on boot, and `executemany` bulk seeding — not live airline/hotel feeds).
 - **Trip Scope:** Single origin/destination round trips (or same-day one-way trips with `start_date == end_date`) per `trip_id`; multi-city legs require separate trips.
 - **Flat Policies & Equal Split:** Refund/change policies are timing-independent; `split_costs` supports equal splitting only with the first traveller assumed as payer.
 - **Text-Only Confirmations:** `get_confirmation_text` returns plain text only (no real emails or payments).
