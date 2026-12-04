@@ -14,7 +14,8 @@ from config import (
 )
 from db import query, query_one
 from helpers import (
-    resolve_city, city_display, format_inr,
+    resolve_city, resolve_city_with_info, format_unsupported_destination_error,
+    city_display, format_inr,
     rooms_needed, nights_between, validate_date_in_seed_range,
 )
 from services.trip import get_trip, TripError
@@ -23,9 +24,10 @@ logger = logging.getLogger("trippilot.search")
 
 
 class SearchError(Exception):
-    def __init__(self, error_code: str, message: str):
+    def __init__(self, error_code: str, message: str, next_hint: str = ""):
         self.error_code = error_code
         self.message = message
+        self.next_hint = next_hint
         super().__init__(message)
 
 
@@ -341,21 +343,27 @@ def search_flights(
     date: str,
     sort_by: str = "score",
     max_results: int = 5,
+    notes_out: Optional[list[str]] = None,
 ) -> list[dict]:
     """Search flights. Returns scored and sorted list."""
     trip = get_trip(trip_id)
     prefs = trip["preferences"]
     traveller_count = trip["traveller_count"]
 
-    # Resolve cities
-    origin_code = resolve_city(origin)
+    # Resolve cities (exact, alias, region, fuzzy)
+    origin_code, o_kind, o_note = resolve_city_with_info(origin)
     if not origin_code:
-        raise SearchError(ErrorCode.UNSUPPORTED_ROUTE,
-                          f"'{origin}' is not a supported city. Supported: {', '.join(CITIES.values())}")
-    dest_code = resolve_city(destination)
+        msg, hint = format_unsupported_destination_error(origin)
+        raise SearchError(ErrorCode.UNSUPPORTED_ROUTE, msg, next_hint=hint)
+    if o_kind == "fuzzy" and o_note and notes_out is not None:
+        notes_out.append(o_note)
+
+    dest_code, d_kind, d_note = resolve_city_with_info(destination)
     if not dest_code:
-        raise SearchError(ErrorCode.UNSUPPORTED_ROUTE,
-                          f"'{destination}' is not a supported city. Supported: {', '.join(CITIES.values())}")
+        msg, hint = format_unsupported_destination_error(destination)
+        raise SearchError(ErrorCode.UNSUPPORTED_ROUTE, msg, next_hint=hint)
+    if d_kind == "fuzzy" and d_note and notes_out is not None:
+        notes_out.append(d_note)
 
     try:
         validate_date_in_seed_range(date)
@@ -425,16 +433,19 @@ def search_stays(
     category: Optional[str] = None,
     sort_by: str = "score",
     max_results: int = 5,
+    notes_out: Optional[list[str]] = None,
 ) -> list[dict]:
     """Search stays. Returns scored and sorted list."""
     trip = get_trip(trip_id)
     prefs = trip["preferences"]
     traveller_count = trip["traveller_count"]
 
-    city_code = resolve_city(city)
+    city_code, c_kind, c_note = resolve_city_with_info(city)
     if not city_code:
-        raise SearchError(ErrorCode.UNSUPPORTED_ROUTE,
-                          f"'{city}' is not a supported city. Supported: {', '.join(CITIES.values())}")
+        msg, hint = format_unsupported_destination_error(city)
+        raise SearchError(ErrorCode.UNSUPPORTED_ROUTE, msg, next_hint=hint)
+    if c_kind == "fuzzy" and c_note and notes_out is not None:
+        notes_out.append(c_note)
 
     try:
         validate_date_in_seed_range(check_in)
@@ -513,16 +524,19 @@ def search_activities(
     category: Optional[str] = None,
     sort_by: str = "score",
     max_results: int = 8,
+    notes_out: Optional[list[str]] = None,
 ) -> list[dict]:
     """Search activities. Returns scored and sorted list."""
     trip = get_trip(trip_id)
     prefs = trip["preferences"]
     traveller_count = trip["traveller_count"]
 
-    city_code = resolve_city(city)
+    city_code, c_kind, c_note = resolve_city_with_info(city)
     if not city_code:
-        raise SearchError(ErrorCode.UNSUPPORTED_ROUTE,
-                          f"'{city}' is not a supported city. Supported: {', '.join(CITIES.values())}")
+        msg, hint = format_unsupported_destination_error(city)
+        raise SearchError(ErrorCode.UNSUPPORTED_ROUTE, msg, next_hint=hint)
+    if c_kind == "fuzzy" and c_note and notes_out is not None:
+        notes_out.append(c_note)
 
     if date:
         try:

@@ -10,7 +10,8 @@ from typing import Optional
 from config import ErrorCode, BUDGET_SPLIT, CITIES
 from db import atomic, query_one, query
 from helpers import (
-    generate_trip_id, resolve_city, city_display,
+    generate_trip_id, resolve_city, resolve_city_with_info,
+    format_unsupported_destination_error, city_display,
     validate_date_range, validate_date_in_seed_range, format_inr,
 )
 from models import BudgetInfo
@@ -43,22 +44,21 @@ def create_trip(
         if len(str(kw)) > 200:
             raise TripError(ErrorCode.VALIDATION_ERROR, "Preference keywords must be 200 characters or fewer.")
 
-    # Validate cities
-    origin_code = resolve_city(origin)
+    # Validate cities (exact, alias, region, fuzzy)
+    match_notes = []
+    origin_code, o_kind, o_note = resolve_city_with_info(origin)
     if not origin_code:
-        supported = ", ".join(CITIES.values())
-        raise TripError(
-            ErrorCode.UNSUPPORTED_ROUTE,
-            f"'{origin}' is not a supported city. Supported cities: {supported}."
-        )
+        msg, hint = format_unsupported_destination_error(origin)
+        raise TripError(ErrorCode.UNSUPPORTED_ROUTE, msg, next_hint=hint)
+    if o_kind == "fuzzy" and o_note:
+        match_notes.append(o_note)
 
-    dest_code = resolve_city(destination)
+    dest_code, d_kind, d_note = resolve_city_with_info(destination)
     if not dest_code:
-        supported = ", ".join(CITIES.values())
-        raise TripError(
-            ErrorCode.UNSUPPORTED_ROUTE,
-            f"'{destination}' is not a supported city. Supported cities: {supported}."
-        )
+        msg, hint = format_unsupported_destination_error(destination)
+        raise TripError(ErrorCode.UNSUPPORTED_ROUTE, msg, next_hint=hint)
+    if d_kind == "fuzzy" and d_note:
+        match_notes.append(d_note)
 
     if origin_code == dest_code:
         raise TripError(ErrorCode.VALIDATION_ERROR, "Origin and destination must be different cities.")
@@ -109,6 +109,7 @@ def create_trip(
             "activities": format_inr(split["activities"]),
             "buffer": format_inr(split["buffer"]),
         },
+        "match_notes": match_notes,
     }
 
 

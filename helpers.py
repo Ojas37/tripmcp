@@ -2,12 +2,16 @@
 Shared utility functions — formatting, ID generation, date helpers.
 """
 
+import difflib
 import math
 import re
 from datetime import date, datetime, timedelta
 from typing import Optional
 
-from config import CITIES, CITY_NAME_TO_CODE, seed_start_date, seed_end_date
+from config import (
+    CITIES, CITY_CATALOG, CITY_NAME_TO_CODE, REGION_SUGGESTIONS,
+    seed_start_date, seed_end_date,
+)
 
 
 # ── Indian Digit Formatting ─────────────────────────────────────────
@@ -42,12 +46,115 @@ def format_inr(amount: int) -> str:
 
 # ── City Helpers ─────────────────────────────────────────────────────
 
-def resolve_city(name_or_code: str) -> Optional[str]:
-    """Resolve a city name or code to its standard 3-letter code.
-    Returns None if not found.
+_INFERRED_PLACE_TYPES = {
+    "bali": "beach", "phuket": "beach", "maldives": "beach", "mauritius": "beach",
+    "krabi": "beach", "langkawi": "beach", "pondicherry": "beach", "puducherry": "beach",
+    "kovalam": "beach", "varkala": "beach", "gokarna": "beach", "alibaug": "beach",
+    "lakshadweep": "beach", "diu": "beach", "puri": "beach",
+    "kasol": "hill", "mussoorie": "hill", "nainital": "hill", "gangtok": "hill",
+    "shillong": "hill", "coorg": "hill", "kodagu": "hill", "kodaikanal": "hill",
+    "lonavala": "hill", "mahabaleshwar": "hill", "mount abu": "hill", "srinagar": "hill",
+    "kashmir": "hill", "gulmarg": "hill", "auli": "hill", "spiti": "hill",
+    "paris": "heritage", "rome": "heritage", "cairo": "heritage", "hampi": "heritage",
+    "jodhpur": "heritage", "jaisalmer": "heritage", "bikaner": "heritage", "khajuraho": "heritage",
+    "madurai": "heritage", "thanjavur": "heritage", "aurangabad": "heritage",
+    "london": "metro", "dubai": "metro", "singapore": "metro", "tokyo": "metro",
+    "bangkok": "metro", "new york": "metro", "chandigarh": "metro", "lucknow": "metro",
+    "haridwar": "spiritual", "tirupati": "spiritual", "shirdi": "spiritual",
+    "bodh gaya": "spiritual", "mathura": "spiritual", "dwarka": "spiritual",
+    "jim corbett": "nature", "kaziranga": "nature", "ranthambore": "nature", "wayanad": "nature",
+}
+
+_TYPE_DISPLAY_ORDER = ["beach", "hill", "heritage", "spiritual", "nature", "metro"]
+
+
+def grouped_supported_cities_text() -> str:
+    """Return all supported cities grouped by type as a concise plain string."""
+    by_type: dict[str, list[str]] = {}
+    for info in CITY_CATALOG.values():
+        by_type.setdefault(info["type"], []).append(info["name"])
+    parts = []
+    for t in _TYPE_DISPLAY_ORDER:
+        if t in by_type:
+            parts.append(f"{t.title()}: {', '.join(by_type[t])}")
+    return " | ".join(parts)
+
+
+def resolve_city_with_info(name_or_code: str) -> tuple[Optional[str], str, Optional[str]]:
+    """Resolve a city name, code, alias, or close spelling using difflib.
+
+    Returns:
+        (code, match_kind, note) where match_kind is 'exact', 'fuzzy', 'region', or 'none'.
     """
-    key = name_or_code.strip().lower()
-    return CITY_NAME_TO_CODE.get(key)
+    raw = (name_or_code or "").strip()
+    key = raw.lower()
+    if not key:
+        return None, "none", None
+
+    if key in CITY_NAME_TO_CODE:
+        return CITY_NAME_TO_CODE[key], "exact", None
+
+    if key in REGION_SUGGESTIONS:
+        codes = REGION_SUGGESTIONS[key]
+        names = " or ".join(CITY_CATALOG[c]["name"] for c in codes)
+        return None, "region", f"'{raw}' is a region, not a city — try {names}."
+
+    # Fuzzy match against known city names and aliases (exclude 3-letter codes to avoid false positives)
+    candidates = [k for k in CITY_NAME_TO_CODE.keys() if len(k) > 3]
+    matches = difflib.get_close_matches(key, candidates, n=1, cutoff=0.75)
+    if matches:
+        code = CITY_NAME_TO_CODE[matches[0]]
+        canonical = CITY_CATALOG[code]["name"]
+        return code, "fuzzy", f"Matched '{raw}' to {canonical} ({code})."
+
+    return None, "none", None
+
+
+def format_unsupported_destination_error(place: str) -> tuple[str, str]:
+    """Build a helpful UNSUPPORTED_ROUTE (message, next_hint) for an unknown city or region."""
+    raw = (place or "").strip()
+    key = raw.lower()
+    grouped = grouped_supported_cities_text()
+
+    if key in REGION_SUGGESTIONS:
+        codes = REGION_SUGGESTIONS[key]
+        names = " or ".join(CITY_CATALOG[c]["name"] for c in codes)
+        msg = (
+            f"'{raw}' is a region, not a city — try {names}. "
+            f"All supported cities — {grouped}."
+        )
+        hint = f"Offer {names} (or another city from the grouped list) to the user and ask which city they prefer."
+        return msg, hint
+
+    inferred_type = _INFERRED_PLACE_TYPES.get(key)
+    if not inferred_type:
+        for kw, t in (
+            ("beach", "beach"), ("island", "beach"), ("hill", "hill"),
+            ("mountain", "hill"), ("temple", "spiritual"), ("fort", "heritage"),
+        ):
+            if kw in key:
+                inferred_type = t
+                break
+
+    if inferred_type:
+        alts = [info["name"] for info in CITY_CATALOG.values() if info["type"] == inferred_type][:6]
+        alt_str = ", ".join(alts)
+        msg = (
+            f"'{raw}' is not supported. Closest {inferred_type} alternatives: {alt_str}. "
+            f"All supported cities — {grouped}."
+        )
+        hint = f"Offer the {inferred_type} alternatives ({alt_str}) or any supported city to the user."
+        return msg, hint
+
+    msg = f"'{raw}' is not a supported destination. Supported cities — {grouped}."
+    hint = "Offer the grouped list of supported Indian cities to the user and ask which city they want."
+    return msg, hint
+
+
+def resolve_city(name_or_code: str) -> Optional[str]:
+    """Resolve a city name, code, alias, or close spelling to its 3-letter code."""
+    code, _, _ = resolve_city_with_info(name_or_code)
+    return code
 
 
 def city_display(code: str) -> str:
