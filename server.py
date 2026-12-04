@@ -15,12 +15,12 @@ from pydantic import Field
 
 from config import CITIES, ErrorCode, PUBLIC_DOMAIN, HOST, PORT, LOG_LEVEL
 from db import init_db, is_seeded
-from helpers import format_inr
+from helpers import format_inr, resolve_city
 from models import success_response, error_response
 from seed import seed_database
 from services.ledger import get_budget
 from services.trip import TripError, create_trip as svc_create_trip, get_trip, update_trip as svc_update_trip, reset_trip as svc_reset_trip, reset_demo_data as svc_reset_demo_data
-from services.search import SearchError, search_flights as svc_search_flights, search_stays as svc_search_stays, search_activities as svc_search_activities, compare_options as svc_compare_options
+from services.search import SearchError, search_flights as svc_search_flights, search_stays as svc_search_stays, search_activities as svc_search_activities, compare_options as svc_compare_options, unsupported_preference_warnings
 from services.booking import BookingError, book_item as svc_book_item, cancel_booking as svc_cancel_booking, change_booking as svc_change_booking, get_booking as svc_get_booking, get_all_bookings, shift_trip as svc_shift_trip
 from services.itinerary import build_itinerary
 from services.split import split_costs as svc_split_costs, add_traveller as svc_add_traveller, set_traveller_preferences as svc_set_traveller_preferences
@@ -194,6 +194,12 @@ def describe_capabilities() -> dict:
             },
             "room_rule": "One room per two guests (ceil). E.g. 3 guests = 2 rooms.",
             "budget_rule": "All amounts are integer rupees. Budget total = spent + remaining always.",
+            "limitations": {
+                "route_scope": "Single-destination round-trip (or same-day one-way) per trip_id; multi-city legs require separate trips.",
+                "timing_policy": "Cancellation refunds and flight change fees are flat regardless of days before departure.",
+                "cost_split": "split_costs supports equal splitting only and assumes the first traveller paid.",
+                "confirmations": "get_confirmation_text returns plain text only; no real emails or payments are sent.",
+            },
             "tools": {
                 "P0_core": ["create_trip", "update_trip", "search_flights", "search_stays", "search_activities",
                             "compare_options", "book_item", "change_booking", "cancel_booking",
@@ -302,12 +308,21 @@ def search_flights(
     def _run():
         mr = max(1, min(10, _parse_int(max_results, "max_results")))
         flights = svc_search_flights(trip_id, origin, destination, date, sort_by, mr)
+        trip = get_trip(trip_id)
         bud = get_budget(trip_id)
+        warnings = unsupported_preference_warnings(trip["preferences"])
+        o_code, d_code = resolve_city(origin), resolve_city(destination)
+        if o_code and d_code and {o_code, d_code} != {trip["origin"], trip["destination"]}:
+            warnings.append(
+                f"Route {o_code}->{d_code} does not match your trip {trip['origin']}<->{trip['destination']}; "
+                "flights on other routes cannot be booked under this trip."
+            )
         if not flights:
             return success_response(
                 f"No available flights found from {origin} to {destination} on {date}.",
                 data={"flights": [], "count": 0},
                 budget=bud,
+                warnings=warnings,
                 next_hint=f"Try a different date or check describe_capabilities for supported cities and date range.",
             )
         return success_response(
@@ -315,6 +330,7 @@ def search_flights(
             f"Sorted by {sort_by}. Best option: {flights[0]['id']} (score {flights[0]['score']}).",
             data={"flights": flights, "count": len(flights)},
             budget=bud,
+            warnings=warnings,
             next_hint=f"Use compare_options to compare top flights, or call book_item with the flight id to book.",
         )
     return _wrap(_run, trip_id)
@@ -345,11 +361,13 @@ def search_stays(
         mr = max(1, min(10, _parse_int(max_results, "max_results")))
         stays = svc_search_stays(trip_id, city, check_in, check_out, category, sort_by, mr)
         bud = get_budget(trip_id)
+        warnings = unsupported_preference_warnings(get_trip(trip_id)["preferences"])
         if not stays:
             return success_response(
                 f"No available stays found in {city} for {check_in} to {check_out}.",
                 data={"stays": [], "count": 0},
                 budget=bud,
+                warnings=warnings,
                 next_hint="Try different dates or a different category filter.",
             )
         return success_response(
@@ -357,6 +375,7 @@ def search_stays(
             f"Best option: {stays[0]['name']} at {format_inr(stays[0]['total_price'])} total.",
             data={"stays": stays, "count": len(stays)},
             budget=bud,
+            warnings=warnings,
             next_hint="Use compare_options to compare stays, or call book_item with the stay id, check_in, and check_out.",
         )
     return _wrap(_run, trip_id)
@@ -385,17 +404,20 @@ def search_activities(
         mr = max(1, min(15, _parse_int(max_results, "max_results")))
         activities = svc_search_activities(trip_id, city, date, category, sort_by, mr)
         bud = get_budget(trip_id)
+        warnings = unsupported_preference_warnings(get_trip(trip_id)["preferences"])
         if not activities:
             return success_response(
                 f"No activities found in {city}" + (f" in category '{category}'" if category else "") + ".",
                 data={"activities": [], "count": 0},
                 budget=bud,
+                warnings=warnings,
                 next_hint="Try a different category or city.",
             )
         return success_response(
             f"Found {len(activities)} activit{'y' if len(activities)==1 else 'ies'} in {city}.",
             data={"activities": activities, "count": len(activities)},
             budget=bud,
+            warnings=warnings,
             next_hint="Call book_item with the activity id and date to book, or use compare_options to compare.",
         )
     return _wrap(_run, trip_id)
@@ -573,7 +595,11 @@ def get_budget_status(
     def _run():
         bud = get_budget(trip_id)
         if bud is None:
-            raise TripError(ErrorCode.NOT_FOUND, f"Trip '{trip_id}' not found.")
+            raise TripError(
+                ErrorCode.NOT_FOUND,
+                f"Trip '{trip_id}' not found.",
+                next_hint="Call create_trip first to start a trip and get a valid trip_id.",
+            )
         return success_response(
             f"Budget: {bud.reconciliation}. {'⚠ OVER BUDGET' if bud.over_budget else '✓ Within budget'}. "
             f"Reconciliation: {'✓ Balanced' if bud.balanced else '⚠ IMBALANCE DETECTED'}.",

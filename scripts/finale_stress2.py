@@ -116,6 +116,8 @@ async def run_one_client(
         "item_id": acts["data"]["activities"][0]["id"],
         "date": (start + timedelta(days=1)).isoformat(),
     })
+    if expect_over and not bk_ac["ok"] and bk_ac.get("error_code") == "OVER_BUDGET":
+        return {"run": run_id, "ok": True}
     assert bk_ac["ok"] and bk_ac["budget"]["balanced"], f"book act failed: {bk_ac}"
 
     new_start = start + timedelta(days=1)
@@ -132,6 +134,8 @@ async def run_one_client(
         "new_item_id": fls2["data"]["flights"][0]["id"],
         "new_date": new_start.isoformat(),
     })
+    if expect_over and not ch_fl["ok"] and ch_fl.get("error_code") == "OVER_BUDGET":
+        return {"run": run_id, "ok": True}
     assert ch_fl["ok"] and ch_fl["budget"]["balanced"], f"move flight failed: {ch_fl}"
 
     ch_st2 = await call("change_booking", {

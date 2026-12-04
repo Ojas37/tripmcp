@@ -59,6 +59,31 @@ def _preference_score(item_attrs: dict, likes: list, dislikes: list) -> int:
     return score
 
 
+KNOWN_PREFERENCE_KEYWORDS = {
+    "early_flights", "red_eye", "beach", "beaches", "beachfront",
+    "pool", "spa", "culture", "cultural", "nature", "water_sports",
+    "adventure", "food", "wellness", "budget", "premium", "luxury",
+    "wifi", "near_airport", "city_centre",
+}
+
+
+def unsupported_preference_warnings(prefs: dict) -> list[str]:
+    """Return warnings for preference keywords that TripPilot cannot filter/score on."""
+    raw = (prefs.get("likes") or []) + (prefs.get("dislikes") or [])
+    unsupported = []
+    for kw in raw:
+        norm = str(kw).strip().lower().replace(" ", "_").replace("-", "_")
+        if norm and norm not in KNOWN_PREFERENCE_KEYWORDS:
+            unsupported.append(str(kw).strip())
+    if not unsupported:
+        return []
+    return [
+        f"Unsupported preference(s) ignored by automated scoring: {', '.join(unsupported)}. "
+        "Supported keywords include beaches, beachfront, pool, spa, wifi, near_airport, city_centre, "
+        "culture, nature, water_sports, adventure, food, wellness, budget, premium, early_flights, red_eye."
+    ]
+
+
 def _attr_matches(attrs: dict, keyword: str) -> bool:
     """Check if an item's attributes match a preference keyword."""
     kw = keyword.lower().replace(" ", "_").replace("-", "_")
@@ -67,6 +92,8 @@ def _attr_matches(attrs: dict, keyword: str) -> bool:
     if kw == "early_flights":
         dep = attrs.get("departure_time", "12:00")
         return dep < EARLY_FLIGHT_CUTOFF
+    if kw == "red_eye":
+        return "red_eye" in [t.lower() for t in attrs.get("tags", [])]
 
     # Area/amenity matching
     area = attrs.get("area", "").lower()
@@ -76,6 +103,10 @@ def _attr_matches(attrs: dict, keyword: str) -> bool:
 
     if kw in ("beach", "beaches", "beachfront"):
         return area == "beachfront" or "beach" in category or "beach_access" in amenities
+    if kw == "near_airport":
+        return area == "near_airport"
+    if kw == "city_centre":
+        return area == "city_centre"
     if kw == "pool":
         return "pool" in amenities
     if kw == "spa":
@@ -90,6 +121,8 @@ def _attr_matches(attrs: dict, keyword: str) -> bool:
         return category == "adventure"
     if kw == "food":
         return category == "food"
+    if kw == "wellness":
+        return category == "wellness"
     if kw == "budget":
         return attrs.get("category") == "budget" or "cheapest" in tags
     if kw in ("premium", "luxury"):

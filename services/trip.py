@@ -19,9 +19,10 @@ logger = logging.getLogger("trippilot.trip")
 
 
 class TripError(Exception):
-    def __init__(self, error_code: str, message: str):
+    def __init__(self, error_code: str, message: str, next_hint: str = ""):
         self.error_code = error_code
         self.message = message
+        self.next_hint = next_hint
         super().__init__(message)
 
 
@@ -115,7 +116,11 @@ def get_trip(trip_id: str) -> dict:
     """Get a trip by ID. Raises TripError if not found."""
     row = query_one("SELECT * FROM trips WHERE id = ?", (trip_id,))
     if row is None:
-        raise TripError(ErrorCode.NOT_FOUND, f"Trip '{trip_id}' not found.")
+        raise TripError(
+            ErrorCode.NOT_FOUND,
+            f"Trip '{trip_id}' not found.",
+            next_hint="Call create_trip first to start a trip and get a valid trip_id.",
+        )
     return _row_to_dict(row)
 
 

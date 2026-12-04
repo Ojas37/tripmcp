@@ -122,12 +122,12 @@ def parse_date(date_str: str) -> date:
 
 def validate_date_range(start_str: str, end_str: str) -> tuple[date, date]:
     """Validate and parse a date range. Returns (start, end).
-    Raises ValueError if invalid.
+    Allows start == end for same-day / one-way trips. Raises ValueError if start > end.
     """
     start = parse_date(start_str)
     end = parse_date(end_str)
-    if start >= end:
-        raise ValueError(f"Start date {start_str} must be before end date {end_str}")
+    if start > end:
+        raise ValueError(f"Start date {start_str} must not be after end date {end_str}")
     return start, end
 
 
